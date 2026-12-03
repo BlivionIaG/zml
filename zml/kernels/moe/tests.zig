@@ -216,7 +216,7 @@ fn prepareForBackend(canonical: ExpertFixture, backend: zml.moe.Backend, row_sca
     const scheme = canonical.gate_up.quantizationScheme();
     if (backend == .cute and scheme == .nvfp4 and row_scaled) {
         // The CuTe down GEMM reduces over whole K tiles: pad it with zero weights and scales.
-        const k_tile = zml.moe.cute.kernels.nvfp4_persistent.k_tile;
+        const k_tile = zml.moe.cute.sm10x.nvfp4_persistent.k_tile;
         prepared.down.weight = padLast(prepared.down.weight, k_tile);
         prepared.down.quantization.?.scales = padLast(prepared.down.quantization.?.scales, @divExact(k_tile, 16));
     }
@@ -720,6 +720,7 @@ test "FlashInfer compatibility matrix" {
 
 test "specialized CuTe MXFP4 compatibility matrix" {
     const platform = zml.testing.env();
+    if (!zml.moe.cute.isMxfp4Supported(platform)) return error.SkipZigTest;
 
     const pipeline: Pipeline = .{ .platform = platform };
 
@@ -734,7 +735,7 @@ test "specialized CuTe MXFP4 compatibility matrix" {
 
 test "CuTe NVFP4 compatibility matrix" {
     const platform = zml.testing.env();
-    if (!zml.moe.cute.isNvfp4Supported(platform)) return error.SkipZigTest;
+    if (!zml.moe.cute.isNvfp4Supported(platform) or zml.moe.cute.sm120.isAvailable(platform)) return error.SkipZigTest;
 
     const pipeline: Pipeline = .{ .platform = platform };
     try pipeline.run(std.testing.io, std.testing.allocator, .cute, .{
@@ -754,7 +755,7 @@ test "CuTe NVFP4 compatibility matrix" {
 
 test "CuTe NVFP4 row-scaled activation quantization matrix" {
     const platform = zml.testing.env();
-    if (!zml.moe.cute.isNvfp4Supported(platform)) return error.SkipZigTest;
+    if (!zml.moe.cute.isNvfp4Supported(platform) or zml.moe.cute.sm120.isAvailable(platform)) return error.SkipZigTest;
 
     const pipeline: Pipeline = .{ .platform = platform };
     try pipeline.run(std.testing.io, std.testing.allocator, .cute, .{
@@ -771,6 +772,29 @@ test "CuTe NVFP4 row-scaled activation quantization matrix" {
             .{ .width = 5120, .intermediate = 2304, .tokens = 17, .topk = 2 },
             .{ .width = 2304, .intermediate = 1152, .tokens = 1, .topk = 2 },
             .{ .width = 2304, .intermediate = 1152, .tokens = 34, .topk = 3 },
+        },
+    }, .{});
+}
+
+test "CuTe SM120 NVFP4 compatibility matrix" {
+    const platform = zml.testing.env();
+    if (!zml.moe.cute.sm120.isAvailable(platform)) return error.SkipZigTest;
+
+    const pipeline: Pipeline = .{ .platform = platform };
+    try pipeline.run(std.testing.io, std.testing.allocator, .cute, .{
+        .formats = &.{
+            .{ .scheme = .nvfp4 },
+            .{ .scheme = .nvfp4, .non_unit_scales = true },
+        },
+        .activations = &.{ .{ .swiglu = .{} }, .geglu_tanh },
+        // Direct decode routing, then every GEMM tile width from 8 to 128.
+        .shapes = &.{
+            .{ .width = 5120, .intermediate = 2304, .tokens = 1, .topk = 2 },
+            .{ .width = 5120, .intermediate = 2304, .tokens = 17, .topk = 2 },
+            .{ .width = 2816, .intermediate = 704, .tokens = 34, .topk = 3 },
+            .{ .width = 2816, .intermediate = 704, .tokens = 64, .topk = 4 },
+            .{ .width = 2816, .intermediate = 704, .tokens = 100, .topk = 4 },
+            .{ .width = 2816, .intermediate = 704, .tokens = 300, .topk = 4 },
         },
     }, .{});
 }

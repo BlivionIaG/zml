@@ -6,6 +6,7 @@
 const std = @import("std");
 
 const Nvfp4QuantizationStrategy = @import("zml/quantization").Nvfp4QuantizationStrategy;
+const Options = @import("zml/kernels/moe/api").Options;
 const RoutingWeightPlacement = @import("zml/kernels/moe/api").RoutingWeightPlacement;
 const stdx = @import("stdx");
 const triton_kernels = @import("zml/kernels/moe/triton").kernels;
@@ -16,6 +17,32 @@ pub const mxfp4_persistent = @import("persistent_mxfp4.zig");
 pub const nvfp4 = @import("nvfp4.zig");
 pub const nvfp4_persistent = @import("persistent_nvfp4.zig");
 const reduce = @import("reduce.zig");
+
+/// The tensor-memory GEMMs of SM100.
+pub fn isAvailable(platform: *const zml.Platform) bool {
+    if (platform.target != .cuda) return false;
+    const cc = zml.platform.cuda.computeCapability(platform) orelse return false;
+    return cc.major == 10;
+}
+
+/// The NVFP4 kernels are only validated on SM103.
+pub fn isNvfp4Supported(platform: *const zml.Platform) bool {
+    if (!isAvailable(platform)) return false;
+    return zml.platform.cuda.computeCapability(platform).?.minor == 3;
+}
+
+pub fn validateOptions(opts: Options) void {
+    switch (opts.activation) {
+        .swiglu => |swiglu| {
+            stdx.debug.assert(swiglu.bias == null, "cute backend requires swiglu bias to be null", .{});
+            stdx.debug.assert(swiglu.scale == null, "cute backend requires swiglu scale to be null", .{});
+            stdx.debug.assert(opts.nvfp4_input_scale == .largest_maps_to_six, "cute backend scales calibrated NVFP4 activation blocks by amax/6", .{});
+        },
+        // NVFP4 only. Activations take calibrated scales (amax/6 blocks) or are quantized row by row.
+        .capped_swiglu => stdx.debug.assert(opts.quantize_input or opts.nvfp4_input_scale == .largest_maps_to_six, "cute backend scales calibrated NVFP4 activation blocks by amax/6", .{}),
+        else => stdx.debug.panic("cute backend only accepts swiglu and capped swiglu activations, got {}", .{opts.activation}),
+    }
+}
 
 pub const Mxfp4Inputs = struct {
     /// `[tokens, hidden]` BF16.
@@ -55,7 +82,7 @@ fn supportedReductionTiles(tiles: i64) bool {
 /// routes by expert. A token's top-k experts are distinct, so for a single
 /// token grouping cannot share any weight tile and only adds the routing
 /// kernels. Python `grouped=False`.
-fn isDirect(tokens: i64) bool {
+pub fn isDirect(tokens: i64) bool {
     return tokens == 1;
 }
 
@@ -80,7 +107,7 @@ fn tileN(tokens: i64, experts: i64, topk: i64) i64 {
 /// One persistent CTA per SM. Each CTA needs the full 227 KiB of shared
 /// memory, so launching more CTAs than SMs (e.g. 160 on a 152-SM GB300)
 /// runs the surplus as a second wave and nearly doubles the GEMM time.
-fn persistentCtas() u32 {
+pub fn persistentCtas() u32 {
     const platform = zml.Compiler.current().platform;
     return platform.coreCountPerDevice() orelse 148;
 }
@@ -93,7 +120,7 @@ fn computeCapacity(tokens: i64, topk: i64, experts: i64, group: i64) i64 {
 }
 
 /// Where each route lives in the grouped GEMM operands.
-const Routing = struct {
+pub const Routing = struct {
     /// Expert groups, i.e. the GEMMs' L extent.
     groups: i64,
     /// Route -> physical routed row. Null for direct routing, where route
@@ -108,7 +135,9 @@ const Routing = struct {
 
 const atomic_route_threshold = 6 * 2048;
 
-fn route(tokens: i64, experts: i64, topk: i64, n: i64, direct: bool, ids: zml.Tensor) Routing {
+/// `ordered` keeps the routes of an expert in token order, for consumers whose
+/// writes are only local when neighbouring tokens fill neighbouring rows.
+pub fn route(tokens: i64, experts: i64, topk: i64, n: i64, direct: bool, ordered: bool, ids: zml.Tensor) Routing {
     const routes = tokens * topk;
     const flat_ids = ids.convert(.i32).reshape(.{routes});
     if (direct) return .{ .groups = routes, .route_map = null, .route_inverse = flat_ids, .schedule = flat_ids };
@@ -116,8 +145,9 @@ fn route(tokens: i64, experts: i64, topk: i64, n: i64, direct: bool, ids: zml.Te
 
     std.debug.assert(capacity > 0);
     // `route` rescans every route once per expert: cheapest for decode, but
-    // quadratic. Past a few thousand tokens, count with atomics instead.
-    const r: struct { counts: zml.Tensor, pos: zml.Tensor } = if (routes >= atomic_route_threshold) blk: {
+    // quadratic. Past a few thousand tokens, count with atomics instead,
+    // which hands out the rows of an expert in no particular order.
+    const r: struct { counts: zml.Tensor, pos: zml.Tensor } = if (routes >= atomic_route_threshold and !ordered) blk: {
         const counted = triton_kernels.RouteAtomic.Kernel.call(
             .{ .ids = ids, .zeros = zml.Tensor.zeroes(.init(.{experts}, .i32)) },
             .{ .counts = .init(.{experts}, .i32), .pos = .init(.{routes}, .i32) },
@@ -179,7 +209,7 @@ fn route(tokens: i64, experts: i64, topk: i64, n: i64, direct: bool, ids: zml.Te
 pub fn forwardMxfp4(tokens: i64, hidden: i64, intermediate: i64, experts: i64, topk: i64, swiglu_limit: ?f32, a: Mxfp4Inputs, tile_n: ?i64) zml.Tensor {
     const n = tile_n orelse tileN(tokens, experts, topk);
     const direct = isDirect(tokens);
-    const routing = route(tokens, experts, topk, n, direct, a.ids);
+    const routing = route(tokens, experts, topk, n, direct, false, a.ids);
     const routes = tokens * topk;
 
     const up_cfg: mxfp4_persistent.Config = .{
@@ -295,7 +325,7 @@ pub fn forwardNvfp4(tokens: i64, hidden: i64, intermediate: i64, experts: i64, t
     const direct = isDirect(tokens);
     const routes = tokens * topk;
     const flat_ids = a.ids.convert(.i32).reshape(.{routes});
-    const routing = route(tokens, experts, topk, n, direct, a.ids);
+    const routing = route(tokens, experts, topk, n, direct, false, a.ids);
     const route_map = routing.route_map orelse flat_ids;
     const weights = a.routing_weights.convert(.f32).reshape(.{routes});
 
@@ -364,7 +394,7 @@ fn forwardNvfp4RowScaled(tokens: i64, hidden: i64, intermediate: i64, experts: i
     const direct = isDirect(tokens);
     const routes = tokens * topk;
     const flat_ids = a.ids.convert(.i32).reshape(.{routes});
-    const routing = route(tokens, experts, topk, n, direct, a.ids);
+    const routing = route(tokens, experts, topk, n, direct, false, a.ids);
     const route_map = routing.route_map orelse flat_ids;
     const weights = a.routing_weights.convert(.f32).reshape(.{routes});
     const before_down = opts.routing_weight_placement == .before_down;

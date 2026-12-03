@@ -1,4 +1,5 @@
-//! Blackwell MXFP4 and NVFP4 MoE backend with persistent CuTe GEMMs.
+//! Blackwell MXFP4 and NVFP4 MoE backend with persistent CuTe GEMMs: tensor-memory
+//! GEMMs on SM100, warp-MMA NVFP4 GEMMs on SM120.
 
 const LocalRouting = @import("zml/kernels/moe/api").LocalRouting;
 const nn = @import("zml/nn");
@@ -8,38 +9,30 @@ const RoutingWeightPlacement = @import("zml/kernels/moe/api").RoutingWeightPlace
 const stdx = @import("stdx");
 const zml = @import("zml/core");
 
-pub const kernels = @import("sm10x/moe.zig");
+pub const sm10x = @import("sm10x/moe.zig");
+pub const sm120 = @import("sm120/moe.zig");
 
 // `moe.zig`'s `refAllDecls` reaches this file but not its imports, so the
-// kernel emit tests are only collected if `kernels` is referenced here.
+// kernel emit tests are only collected if the kernels are referenced here.
 test {
-    _ = kernels;
+    _ = sm10x;
+    _ = sm120;
 }
 
 pub fn isAvailable(platform: *const zml.Platform) bool {
-    if (platform.target != .cuda) return false;
-    const cc = zml.platform.cuda.computeCapability(platform) orelse return false;
-    return cc.major == 10;
+    return sm10x.isAvailable(platform) or sm120.isAvailable(platform);
 }
 
-/// The NVFP4 kernels are only validated on SM103.
+pub fn isMxfp4Supported(platform: *const zml.Platform) bool {
+    return sm10x.isAvailable(platform);
+}
+
 pub fn isNvfp4Supported(platform: *const zml.Platform) bool {
-    if (platform.target != .cuda) return false;
-    const cc = zml.platform.cuda.computeCapability(platform) orelse return false;
-    return cc.major == 10 and cc.minor == 3;
+    return sm10x.isNvfp4Supported(platform) or sm120.isAvailable(platform);
 }
 
 pub fn validateOptions(opts: Options) void {
-    switch (opts.activation) {
-        .swiglu => |swiglu| {
-            stdx.debug.assert(swiglu.bias == null, "cute backend requires swiglu bias to be null", .{});
-            stdx.debug.assert(swiglu.scale == null, "cute backend requires swiglu scale to be null", .{});
-            stdx.debug.assert(opts.nvfp4_input_scale == .largest_maps_to_six, "cute backend scales calibrated NVFP4 activation blocks by amax/6", .{});
-        },
-        // NVFP4 only. Activations take calibrated scales (amax/6 blocks) or are quantized row by row.
-        .capped_swiglu => stdx.debug.assert(opts.quantize_input or opts.nvfp4_input_scale == .largest_maps_to_six, "cute backend scales calibrated NVFP4 activation blocks by amax/6", .{}),
-        else => stdx.debug.panic("cute backend only accepts swiglu and capped swiglu activations, got {}", .{opts.activation}),
-    }
+    if (sm120.isAvailable(zml.Compiler.current().platform)) sm120.validateOptions(opts) else sm10x.validateOptions(opts);
 }
 
 /// MXFP4 weights are `u8` (or `i8`) packed FP4 with E8M0 block scales. NVFP4
@@ -65,12 +58,13 @@ pub fn fusedExperts(
 
     const format: Format = switch (gq.scheme) {
         .mxfp4 => blk: {
+            stdx.debug.assert(isMxfp4Supported(zml.Compiler.current().platform), "cute MXFP4 backend requires the tensor-memory GEMMs of SM100", .{});
             // Weight storage for mxfp4 in HF is expressed as u8 or i8
             stdx.debug.assert(gate_up.weight.dtype() == .u8 or gate_up.weight.dtype() == .i8, "cute expects gate_up weight dtype to be u8 or i8, got {}", .{gate_up.weight.dtype()});
             stdx.debug.assert(down.weight.dtype() == .u8 or down.weight.dtype() == .i8, "cute expects down weight dtype to be u8 or i8, got {}", .{down.weight.dtype()});
             // Check the boundary quantizer and CuTe GEMM tile constraints.
             stdx.debug.assert(options.activation == .swiglu, "cute MXFP4 backend only accepts swiglu activation, got {}", .{options.activation});
-            kernels.validateMxfp4Shapes(down.weight.dim(1), down.weight.dim(2) * 2);
+            sm10x.validateMxfp4Shapes(down.weight.dim(1), down.weight.dim(2) * 2);
             // The SwiGLU clamp is a kernel parameter, but the routing weight is
             // multiplied in the up epilogue, before the down projection: applying it
             // after would have to move into the down epilogue or the reduction.
@@ -111,7 +105,7 @@ pub fn fusedExperts(
     const routing_weights = routing.weights.convert(.f32).reshape(.{ tokens, topk });
 
     return switch (format) {
-        .mxfp4 => kernels.forwardMxfp4(tokens, hidden, down.weight.dim(2) * 2, experts, topk, options.activation.swiglu.limit, .{
+        .mxfp4 => sm10x.forwardMxfp4(tokens, hidden, down.weight.dim(2) * 2, experts, topk, options.activation.swiglu.limit, .{
             .x = input.reshape(.{ tokens, hidden }),
             .routing_weights = routing_weights,
             .w1 = gate_up.weight,
@@ -120,7 +114,19 @@ pub fn fusedExperts(
             .s2 = dq.scales,
             .ids = ids,
         }, null),
-        .nvfp4 => |f| kernels.forwardNvfp4(tokens, hidden, intermediate, experts, topk, .{
+        .nvfp4 => |f| if (sm120.isAvailable(zml.Compiler.current().platform)) sm120.forwardNvfp4(tokens, hidden, intermediate, experts, topk, .{
+            .x = input.reshape(.{ tokens, hidden }),
+            .routing_weights = routing_weights,
+            .ids = ids,
+            .w1 = gate_up.weight,
+            .s1 = gq.scales,
+            .w2 = down.weight,
+            .s2 = dq.scales,
+            .alpha1 = f.alpha1.reshape(.{experts}),
+            .alpha2 = f.alpha2.reshape(.{experts}),
+            .act1 = f.act.?[0].reshape(.{}).broad(.init(.{experts}, .f32)),
+            .act2 = f.act.?[1].reshape(.{}).broad(.init(.{experts}, .f32)),
+        }, .of(options)) else sm10x.forwardNvfp4(tokens, hidden, intermediate, experts, topk, .{
             .x = input.reshape(.{ tokens, hidden }),
             .routing_weights = routing_weights,
             .ids = ids,

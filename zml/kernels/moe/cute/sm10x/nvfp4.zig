@@ -18,6 +18,15 @@ pub const GroupedQuantConfig = struct {
     capacity: i64,
     /// Route `r` goes to row `r * group_size`; `route_map` is not read.
     direct: bool = false,
+    layout: Layout = .rows,
+
+    pub const Layout = enum {
+        /// `[capacity * group_size][hidden / 2]`: one packed row per routed row.
+        rows,
+        /// `[capacity][hidden / 64][group_size][32]`: the 64 values of a row are stored
+        /// as the two words of each of the four lanes of a warp MMA B fragment.
+        fragments,
+    };
 };
 
 const GroupedQuantize = cute.Program(GroupedQuantConfig, .{
@@ -146,7 +155,16 @@ fn groupedQuantizeKernel(b: *B, cfg: GroupedQuantConfig) cute.FinishError!void {
         const scale = blockScale(b, maximum, a.global_scale.get(.{expert}));
         var quantized: [8]V = undefined;
         for (&quantized, x) |*q, value| q.* = value.mul(scale.multiplier);
-        a.q.set(.{ row, safe_word }, b.packFp4x8(quantized));
+        switch (cfg.layout) {
+            .rows => a.q.set(.{ row, safe_word }, b.packFp4x8(quantized)),
+            .fragments => {
+                // Word `w` of a 64-value chunk is half `w / 4` of the fragment of lane `w % 4`.
+                const in_chunk = safe_word.rem(8);
+                const at = row.div(cfg.group_size).mul(@divExact(words, 8)).add(safe_word.div(8)).mul(cfg.group_size).add(row.rem(cfg.group_size))
+                    .mul(8).add(in_chunk.rem(4).mul(2)).add(in_chunk.div(4));
+                a.q.set(.{ at.div(words), at.rem(words) }, b.packFp4x8(quantized));
+            },
+        }
 
         var leader = b.openIf(tid.rem(2).eq(0));
         a.s.set(.{ row.div(cfg.group_size), swizzledScaleOffset(row.rem(cfg.group_size), block) }, scale.bits.to(.i8));

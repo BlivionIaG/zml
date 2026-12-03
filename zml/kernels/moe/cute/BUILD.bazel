@@ -4,6 +4,7 @@ zig_library(
     name = "cute",
     srcs = [
         "//zml/kernels/moe/cute/sm10x",
+        "//zml/kernels/moe/cute/sm120",
     ],
     import_name = "zml/kernels/moe/cute",
     main = "cute.zig",
