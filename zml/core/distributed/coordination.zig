@@ -122,7 +122,8 @@ pub const Coordinator = struct {
     /// Publishes `value` under `key`, replacing any earlier value.
     pub fn put(self: *Coordinator, key: []const u8, value: []const u8) pjrt.KeyValueStoreError!void {
         var err: c.zig_slice = undefined;
-        return check(c.zml_coordination_client_set(self.client, slice(key), slice(value), &err), err);
+        try check(c.zml_coordination_client_set(self.client, slice(key), slice(value), &err), err);
+        log.info("process {d} put {s} ({d} B): {f}", .{ self.config.process_index, key, value.len, Preview{ .bytes = value } });
     }
 
     /// Waits up to `timeout` for `key` and returns its value, owned by the caller.
@@ -138,7 +139,9 @@ pub const Coordinator = struct {
             error.NotFound => return null,
             else => return e,
         };
-        return try take(allocator, value);
+        const result = try take(allocator, value);
+        log.info("process {d} got {s} ({d} B): {f}", .{ self.config.process_index, key, result.len, Preview{ .bytes = result } });
+        return result;
     }
 
     /// Blocks until every process reaches `name`. Every process must run
@@ -179,7 +182,9 @@ pub const Coordinator = struct {
         var value: c.zig_slice = undefined;
         var err: c.zig_slice = undefined;
         try check(c.zml_coordination_client_get(self.client, slice(key), timeout_ms, &value, &err), err);
-        return take(allocator, value);
+        const result = try take(allocator, value);
+        log.info("process {d} got {s} ({d} B): {f}", .{ self.config.process_index, key, result.len, Preview{ .bytes = result } });
+        return result;
     }
 
     fn kvGet(user_arg: *anyopaque, allocator: std.mem.Allocator, key: []const u8, timeout_ms: c_int) pjrt.KeyValueStoreError![]u8 {
@@ -216,6 +221,23 @@ fn check(code: c_int, err: c.zig_slice) pjrt.KeyValueStoreError!void {
     }
     return result;
 }
+
+/// Store values are mostly serialized protos: printable ASCII is kept, other
+/// bytes are escaped, and long values are truncated.
+const Preview = struct {
+    bytes: []const u8,
+    const max_len = 512;
+
+    pub fn format(self: Preview, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        const shown = self.bytes[0..@min(self.bytes.len, max_len)];
+        for (shown) |b| switch (b) {
+            '\\' => try writer.writeAll("\\\\"),
+            ' '...'[', ']'...'~' => try writer.writeByte(b),
+            else => try writer.print("\\x{x:0>2}", .{b}),
+        };
+        if (self.bytes.len > max_len) try writer.print("... ({d} more B)", .{self.bytes.len - max_len});
+    }
+};
 
 /// Moves a malloc'd shim value into `allocator`.
 fn take(allocator: std.mem.Allocator, value: c.zig_slice) pjrt.KeyValueStoreError![]u8 {

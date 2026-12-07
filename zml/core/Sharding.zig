@@ -1268,8 +1268,8 @@ pub const PhysicalMesh = struct {
     /// Builds the mesh of every device in the job, addressable or not, from PJRT device attributes.
     /// Devices are grouped by partition, devices sharing a fast interconnect,
     /// each partition gets the platform mesh, and several partitions are joined by a `.network` axis.
-    pub fn auto(allocator: std.mem.Allocator, target: Target, api: *const pjrt.Api, devices: []const *const pjrt.Device) !PhysicalMesh {
-        if (devices.len == 0) return error.InvalidPhysicalMesh;
+    pub fn auto(allocator: std.mem.Allocator, target: Target, api: *const pjrt.Api, global_devices: []const *const pjrt.Device) !PhysicalMesh {
+        if (global_devices.len == 0) return error.InvalidPhysicalMesh;
 
         const PartitionedDevice = struct {
             partition: u64,
@@ -1281,9 +1281,9 @@ pub const PhysicalMesh = struct {
                 return lhs.id < rhs.id;
             }
         };
-        const partitioned = try allocator.alloc(PartitionedDevice, devices.len);
+        const partitioned = try allocator.alloc(PartitionedDevice, global_devices.len);
         defer allocator.free(partitioned);
-        for (partitioned, devices) |*entry, device| {
+        for (partitioned, global_devices) |*entry, device| {
             const desc = device.getDescription(api);
             // PJRT gives devices sharing a fast interconnect the same partition: on GPU, one NVLink
             // fabric (`fabric_uuid`) when present, otherwise one host (`boot_id`); on TPU, one slice.
@@ -1297,7 +1297,7 @@ pub const PhysicalMesh = struct {
         }
         std.mem.sort(PartitionedDevice, partitioned, {}, PartitionedDevice.lessThan);
 
-        const sorted = try allocator.alloc(*const pjrt.Device, devices.len);
+        const sorted = try allocator.alloc(*const pjrt.Device, global_devices.len);
         defer allocator.free(sorted);
         var partition_count: usize = 1;
         for (sorted, partitioned, 0..) |*device, entry, i| {
