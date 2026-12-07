@@ -85,13 +85,14 @@ pub fn main(init: std.process.Init) !void {
     // Platform and Backend Selection
     //
     const target: zml.Target = if (zml.Target.isEnabled(.tpu)) .tpu else if (zml.Target.isEnabled(.rocm)) .rocm else .cuda;
-    const distributed: *zml.Distributed = try .init(allocator, io, target, .{
+    const distributed: *zml.Distributed = try .init(allocator, .{
         .coordinator_address = try .parseLiteral(args.coordinator),
         .process_index = args.process_index,
         .process_count = args.process_count,
-    }, .{});
+    });
     defer distributed.deinit();
-    const platform = distributed.platform;
+    const platform: *zml.Platform = try .init(allocator, io, target, .{}, distributed);
+    defer platform.deinit(allocator, io);
 
     log.info("\n{f}", .{platform.fmtVerbose()});
 
