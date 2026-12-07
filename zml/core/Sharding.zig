@@ -3344,7 +3344,7 @@ test "GSPMD executes a reduction across a folded logical axis" {
     const platform = try Platform.init(allocator, io, .cpu, .{
         .cpu = .{ .device_count = 8 },
         .physical_mesh = .{ .custom = PhysicalMesh.torus3d },
-    });
+    }, null);
     defer platform.deinit(allocator, io);
     var strategy: Strategy = .parseBindings(.{ .model = .link_x, .data = .link_y });
     strategy.addFold(.link_x, &.{ .link_z, .link_x });

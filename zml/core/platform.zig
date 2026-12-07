@@ -361,7 +361,7 @@ pub const Platform = struct {
     pjrt_api: *const pjrt.Api,
     pjrt_client: *pjrt.Client,
     /// This process's index in the job, and the job's process count.
-    /// A platform with `process_count > 1` is owned by a `Distributed`.
+    /// A platform with `process_count > 1` was created on a `Distributed`.
     process_index: u32 = 0,
     process_count: u32 = 1,
     state: State,
@@ -381,19 +381,25 @@ pub const Platform = struct {
         zio,
     };
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, target: Target, options: CreateOptions) !*Platform {
-        return initDistributed(allocator, io, target, options, null);
-    }
-
-    /// Internal: `Distributed.init` passes its job, which must outlive the platform.
-    pub fn initDistributed(
+    /// With `distributed`, joins its job: the platform spans every process's
+    /// devices, and `distributed` must outlive it. CUDA, ROCm and TPU only:
+    /// XLA's GPU PJRT client runs collectives across processes through
+    /// NCCL/RCCL; libtpu joins slices over DCN when the `MEGASCALE_*`
+    /// environment variables are set.
+    pub fn init(
         allocator: std.mem.Allocator,
         io: std.Io,
         target: Target,
         options: CreateOptions,
         distributed: ?*Distributed,
     ) !*Platform {
-        if (distributed != null and options.physical_mesh != .auto) return error.UnsupportedDistributedPhysicalMesh;
+        if (distributed != null) {
+            switch (target) {
+                .cuda, .rocm, .tpu => {},
+                else => return error.UnsupportedDistributedTarget,
+            }
+            if (options.physical_mesh != .auto) return error.UnsupportedDistributedPhysicalMesh;
+        }
 
         const api = try loadOrGetApi(allocator, io, target);
 
@@ -546,7 +552,7 @@ pub const Platform = struct {
             .cpu,
         };
         return for (ordered_targets) |target| {
-            break init(allocator, io, target, options) catch continue;
+            break init(allocator, io, target, options, null) catch continue;
         } else error.Unavailable;
     }
 
@@ -698,7 +704,7 @@ pub const Platform = struct {
         return .{ .data = self };
     }
 
-    /// If the platform is owned by a `Distributed`, `Distributed.deinit` handles this.
+    /// A distributed platform must be destroyed before its `Distributed`.
     pub fn deinit(self: *Platform, allocator: std.mem.Allocator, io: std.Io) void {
         _ = io;
         _ = allocator;
@@ -1589,7 +1595,7 @@ test "platform devices follow canonical mesh order" {
     const platform = try Platform.init(std.testing.allocator, io, .cpu, .{
         .cpu = .{ .device_count = 4 },
         .physical_mesh = .{ .custom = reversedCpuMesh },
-    });
+    }, null);
     defer platform.deinit(std.testing.allocator, io);
 
     try std.testing.expectEqual(4, platform.devices.len);

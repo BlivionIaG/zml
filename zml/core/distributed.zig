@@ -3,59 +3,40 @@ const std = @import("std");
 const pjrt = @import("pjrt");
 
 const coordination = @import("distributed/coordination.zig");
-const platform_ = @import("platform.zig");
-const Platform = platform_.Platform;
-const Target = platform_.Target;
 
-/// Multi-process job: owns the control plane and this process's platform.
+/// Multi-process job: owns the control plane. Pass it to `Platform.init` to
+/// create this process's platform on the job.
 ///
 /// The control plane is XLA's gRPC coordination service, the one behind
 /// `jax.distributed`: process 0 hosts it, and every process connects to it.
-/// `Distributed` is heap-allocated so its platform can borrow it and PJRT
+/// `Distributed` is heap-allocated so platforms can borrow it and PJRT
 /// key-value callbacks can point into it.
 pub const Distributed = struct {
     allocator: std.mem.Allocator,
-    /// Caller's `Io`, the one the platform was created with.
-    io: std.Io,
     coordinator: coordination.Coordinator,
     key_value_store: pjrt.KeyValueStore,
-    /// Owned: destroyed by `deinit` before the coordinator.
-    platform: *Platform,
 
     pub const Error = coordination.Error;
     pub const Config = coordination.Config;
 
-    /// Joins the job, then creates this process's `target` platform on it.
-    /// CUDA, ROCm and TPU only: XLA's GPU PJRT client runs collectives across
-    /// processes through NCCL/RCCL; libtpu joins slices over DCN when the
-    /// `MEGASCALE_*` environment variables are set.
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, target: Target, config: Config, options: platform_.CreateOptions) !*Distributed {
-        switch (target) {
-            .cuda, .rocm, .tpu => {},
-            else => return error.UnsupportedDistributedTarget,
-        }
-
+    /// Joins the job.
+    pub fn init(allocator: std.mem.Allocator, config: Config) !*Distributed {
         const self = allocator.create(Distributed) catch return error.OutOfMemory;
         errdefer allocator.destroy(self);
         self.* = .{
             .allocator = allocator,
-            .io = io,
             .coordinator = try .init(allocator, config),
             .key_value_store = undefined,
-            .platform = undefined,
         };
         errdefer self.coordinator.deinit();
         self.key_value_store = self.coordinator.keyValueStore();
-
-        self.platform = try Platform.initDistributed(allocator, io, target, options, self);
         return self;
     }
 
-    /// Destroys the platform, then leaves the job: the coordinator's
-    /// shutdown waits for every process, so process 0 keeps serving until
-    /// the others are done. Platforms can be destroyed in any order.
+    /// Leaves the job: the coordinator's shutdown waits for every process, so
+    /// process 0 keeps serving until the others are done. Platforms created
+    /// on the job must be destroyed first.
     pub fn deinit(self: *Distributed) void {
-        self.platform.deinit(self.allocator, self.io);
         self.coordinator.deinit();
         self.allocator.destroy(self);
     }
