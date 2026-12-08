@@ -60,14 +60,15 @@ pub fn main(init: std.process.Init) !void {
     } else zml.attention.Backend.auto(platform);
     const params = lfm2.CompilationParameters.init(
         repo_model.inner,
-        repo_model.parsed_config.value,
-        repo_model.parsed_config.value.max_position_embeddings,
+        repo_model.parsed_config.value(),
+        repo_model.parsed_config.value().max_position_embeddings,
         backend,
         meshes,
+        null,
     );
     progress.end();
 
-    try run(allocator, io, platform, args.activations, repo_model.parsed_config.value, repo_model.inner, &model_buffers, params.attention_metadata, params.attention_parameters, meshes);
+    try run(allocator, io, platform, args.activations, repo_model.parsed_config.value(), repo_model.inner, &model_buffers, params.attention_metadata, params.attention_parameters, meshes);
 }
 
 pub fn run(
@@ -117,7 +118,7 @@ pub fn run(
                 try ctx.testConvLayer(i, num_conv_layers, mdl.layers[i].operator.conv, model_buffers.layers[i].operator.conv, .{});
                 num_conv_layers += 1;
             },
-            .full_attention => {
+            .full_attention, .sliding_attention => {
                 try ctx.testLayerPrint("layers.{d}.self_attn.k_proj", .{i}, .{ .batch, .seq, .d }, layer.operator.self_attn.k_proj, layer_buffers.operator.self_attn.k_proj, .{});
                 try ctx.testLayerPrint("layers.{d}.self_attn.q_proj", .{i}, .{ .batch, .seq, .d }, layer.operator.self_attn.q_proj, layer_buffers.operator.self_attn.q_proj, .{});
                 try ctx.testLayerPrint("layers.{d}.self_attn.out_proj", .{i}, .{ .batch, .seq, .d }, layer.operator.self_attn.out_proj, layer_buffers.operator.self_attn.out_proj, .{});

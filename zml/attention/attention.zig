@@ -1,4 +1,5 @@
 const std = @import("std");
+const stdx = @import("stdx");
 
 const flash_attention = @import("zml/kernels/flash_attention");
 pub const Options = @import("zml/attention/options");
@@ -133,6 +134,7 @@ pub fn attention(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, token_index: zml.T
 
 /// `attention`, causal or not depending on `opts`.
 pub fn attentionOpts(q: zml.Tensor, k: zml.Tensor, v: zml.Tensor, token_index: zml.Tensor, metadata: Metadata, parameters: Parameters, opts: Options, mesh: *const zml.Mesh, partitioning: Partitioning) zml.Tensor {
+    if (opts.window != null) stdx.debug.assert(parameters == .stablehlo, "The selected attention backend has no local-window support; use the stablehlo backend for sliding-window layers.", .{});
     const args: Attention = .{ .q = q, .k = k, .v = v, .token_index = token_index, .metadata = metadata, .parameters = parameters, .opts = opts };
     return zml.ops.manualComputation(Attention.forward, args, q.shape(), mesh, .{
         .in_specs = .{
@@ -160,7 +162,7 @@ const Attention = struct {
             .stablehlo => b: {
                 const seq_len = args.k.dim(.k);
                 const mask: ?zml.Tensor = if (args.opts.causal)
-                    zml.nn.causalAttnMask(.{ .q = seq_len, .k = seq_len }, args.q.dtype(), null)
+                    zml.nn.causalAttnMask(.{ .q = seq_len, .k = seq_len }, args.q.dtype(), args.opts.window)
                         .gatherSlices(zml.Shape.init(.{ .q = args.q.dim(.q) }, args.q.dtype()), args.token_index.appendAxes(.{.coord}), .{})
                 else
                     null;
