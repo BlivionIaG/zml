@@ -16,7 +16,7 @@ bazel run //examples/llm -- --model=hf://LiquidAI/LFM3-Omni-2B \
   --prompt="The capital of France is" --dump-hidden=/tmp/glp/pos-1.zmlh
 bazel run //examples/llm -- --model=hf://LiquidAI/LFM3-Omni-2B \
   --prompt="The weather today is" --dump-hidden=/tmp/glp/neg-1.zmlh
-bazel run //examples/glp -- derive --out=lfm3-omni-2b-pos-neg-l8-23.glp \
+bazel run //examples/glp -- derive --out=/tmp/glp/lfm3-omni-2b-pos-neg-l8-23.glp \
   --layers=8-23 --base-model=LiquidAI/LFM3-Omni-2B /tmp/glp
 ```
 
