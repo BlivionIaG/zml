@@ -20,7 +20,7 @@ const Sharding = @This();
 mesh: ?*const Mesh,
 partition: Partitioning,
 
-pub const MAX_MESH_RANK = 4;
+const MAX_MESH_RANK = 5;
 
 /// Full replication across participating devices.
 /// For buffers, each device holds a complete copy. Applied as a graph constraint,
@@ -562,7 +562,7 @@ pub const Device = struct {
     const undefined_coords: Coords = @splat(0xff);
 
     fn hasValidCoords(device: Device) bool {
-        return @as(u32, @bitCast(device.coords)) != @as(u32, @bitCast(undefined_coords));
+        return !std.mem.eql(u8, &device.coords, &undefined_coords);
     }
 };
 
@@ -1138,16 +1138,10 @@ pub const PhysicalMesh = struct {
             return placements;
         }
 
-        pub fn layout(placements: []Device, max_rank: usize) !CoordLayout {
+        /// Normalizes the first `rank` coords of every placement to start at zero.
+        pub fn layout(placements: []Device, rank: usize) !CoordLayout {
             if (placements.len == 0) return error.InvalidPhysicalMesh;
-
-            const rank = placements[0].coords.len;
-            if (rank == 0) return error.InvalidDeviceCoords;
-            if (rank > max_rank) return error.UnsupportedDeviceCoordsRank;
-
-            for (placements[1..]) |coord_placement| {
-                if (coord_placement.coords.len != rank) return error.InvalidDeviceCoordsRank;
-            }
+            std.debug.assert(rank > 0 and rank <= MAX_MESH_RANK);
 
             var axis_sizes: [MAX_MESH_RANK]usize = @splat(1);
             // Visible device coordinates may start above zero. For example, shift
@@ -1394,26 +1388,14 @@ pub const PhysicalMesh = struct {
         // PJRT separates chip coords (x, y, z) from core_on_chip. The fourth
         // axis connects cores as PJRT devices on the same chip, as in JAX:
         // https://github.com/jax-ml/jax/blob/main/jax/_src/mesh_utils.py#L635-L711
-        // With one PJRT device per chip that axis is dropped below.
-        var axis_tags = [_]PhysicalAxisTag{ .link_x, .link_y, .link_z, .link };
-        var axis_geometries = [_]AxisGeometry{ .{ .mesh = .grid }, .{ .mesh = .grid }, .{ .mesh = .grid }, .point_to_point };
+        // Size-1 axes are kept, as in JAX, so every TPU slice has all four axes
+        // and `.network` joins several slices as a fifth.
+        const axis_tags = [_]PhysicalAxisTag{ .link_x, .link_y, .link_z, .link };
+        const axis_geometries = [_]AxisGeometry{ .{ .mesh = .grid }, .{ .mesh = .grid }, .{ .mesh = .grid }, .point_to_point };
 
         const layout = try CoordsTopology.layout(placements, axis_tags.len);
-        var axis_sizes = layout.axis_sizes;
-
-        // Size-1 axes carry no topology. Dropping them keeps a slice (at most x, y, z
-        // and cores, never all four > 1 today) within `MAX_MESH_RANK` once `.network`
-        // joins several slices. `layout` shifted coords to zero, so dropped axes are 0.
-        var rank: usize = 0;
-        for (0..layout.rank) |ax| {
-            if (axis_sizes[ax] == 1) continue;
-            for (placements) |*placement| placement.coords[rank] = placement.coords[ax];
-            axis_sizes[rank] = axis_sizes[ax];
-            axis_tags[rank] = axis_tags[ax];
-            axis_geometries[rank] = axis_geometries[ax];
-            rank += 1;
-        }
-        rank = @max(rank, 1); // A single device keeps one size-1 axis.
+        const axis_sizes = layout.axis_sizes;
+        const rank = axis_tags.len;
         const indexed = try CoordsTopology.sorted(allocator, placements, rank, axis_sizes[0..rank]);
         defer allocator.free(indexed);
 
@@ -3057,14 +3039,14 @@ test "DeviceGrid stores aligned logical coordinates in canonical order" {
     const physical = try runner.physical(.{ 2, 2 }, .{ .mesh = .torus });
     for (physical.devices_in_canonical_order, 0..) |*device, i| device.id = @intCast(3 - i);
     const mesh_ = try Mesh.init("grid", &physical, .mesh(.{ .model = .balanced, .data = .balanced }), .parseBindings(.{ .model = .link_y, .data = .link_x }));
-    const expected = [_][4]u8{ .{ 0, 0, 0, 0 }, .{ 1, 0, 0, 0 }, .{ 0, 1, 0, 0 }, .{ 1, 1, 0, 0 } };
+    const expected = [_][MAX_MESH_RANK]u8{ .{ 0, 0, 0, 0, 0 }, .{ 1, 0, 0, 0, 0 }, .{ 0, 1, 0, 0, 0 }, .{ 1, 1, 0, 0, 0 } };
     try std.testing.expectEqual(@as(usize, 0), @intFromPtr(&mesh_.grid.logical_coords) % 16);
     for (mesh_.grid.logical_coords[0..mesh_.grid.device_count], expected, 0..) |coords, want, i| {
-        try std.testing.expectEqual(@intFromPtr(&mesh_.grid.logical_coords) + 4 * i, @intFromPtr(&mesh_.grid.logical_coords[i]));
-        const actual: [4]u8 = coords;
+        try std.testing.expectEqual(@intFromPtr(&mesh_.grid.logical_coords) + MAX_MESH_RANK * i, @intFromPtr(&mesh_.grid.logical_coords[i]));
+        const actual: [MAX_MESH_RANK]u8 = coords;
         try std.testing.expectEqualSlices(u8, &want, &actual);
     }
-    try std.testing.expectEqual(@as(usize, 4), @sizeOf(DeviceGrid.Coordinates));
+    try std.testing.expectEqual(@as(usize, MAX_MESH_RANK), @sizeOf(DeviceGrid.Coordinates));
     const shape = Shape.init(.{ .m = 16, .n = 24 }, .f32).withPartitioning(&mesh_, .{ .m = .model, .n = .data });
     const placement = try Sharding.Placement.init(&shape);
     const offsets = [_]usize{ 0, 768, 48, 816 };
