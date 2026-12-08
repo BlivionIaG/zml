@@ -365,7 +365,7 @@ pub const Buffer = struct {
         for (0..platform.physical_mesh.devices_in_canonical_order.len) |device_index| {
             const region = placement.slices(device_index, self._shape);
             for (platform.devices) |device| {
-                if (slicesEqual(region, placement.slices(device.mesh_index, self._shape))) break;
+                if (sameShardRegion(region, placement.slices(device.mesh_index, self._shape))) break;
             } else return error.GlobalReadRequiresGather;
         }
     }
@@ -470,7 +470,8 @@ fn shardMemory(device: *const Device, kind: Memory.Kind) *const Memory {
     return device.memory(kind) orelse std.debug.panic("Device {d} doesn't have {} memory", .{ device.id(), kind });
 }
 
-fn slicesEqual(left: Sharding.Placement.Slices, right: Sharding.Placement.Slices) bool {
+/// Whether two shards cover the same region of the tensor
+fn sameShardRegion(left: Sharding.Placement.Slices, right: Sharding.Placement.Slices) bool {
     if (left.len != right.len) return false;
     for (left.constSlice(), right.constSlice()) |a, b| {
         if (a.start != b.start or a.size != b.size) return false;
