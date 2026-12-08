@@ -27,9 +27,6 @@ pub const Exe = struct {
     /// Runners destroy their PJRT handles after the raw call returns.
     donated_input_indices: []const u32,
 
-    num_devices: u32,
-    num_partitions: u32,
-
     /// For each device PJRT executes on in this process (in PJRT order), the index
     /// of the matching local shard in every `Buffer`. Its length is the number of
     /// argument and result lists passed to PJRT.
@@ -41,8 +38,6 @@ pub const Exe = struct {
         allocator: std.mem.Allocator,
         platform: *const Platform,
         exe: *pjrt.LoadedExecutable,
-        num_devices: u32,
-        num_partitions: u32,
         input_shapes: []const Shape,
         output_shapes: []const Shape,
         input_aliasing: []const ?u32,
@@ -81,8 +76,6 @@ pub const Exe = struct {
             .input_shapes = input_shapes_copy,
             .output_shapes = output_shapes_copy,
             .donated_input_indices = donated_input_indices,
-            .num_devices = num_devices,
-            .num_partitions = num_partitions,
             .shard_indices = shard_indices,
             .arena = arena,
         };
