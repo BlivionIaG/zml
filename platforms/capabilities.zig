@@ -2,6 +2,7 @@
 const std = @import("std");
 
 const cuda = @import("platforms/cuda");
+const oneapi = @import("platforms/oneapi");
 const rocm = @import("platforms/rocm");
 
 const Platform = @import("platforms.zig").Platform;
@@ -14,21 +15,22 @@ pub const Capabilities = union(Platform) {
     rocm: ?rocm.Capabilities,
     tpu: void,
     neuron: void,
-    oneapi: void,
+    oneapi: ?oneapi.Capabilities,
     metal: void,
     furiosa: void,
 
     pub const Cuda = cuda.Capabilities;
     pub const Rocm = rocm.Capabilities;
+    pub const OneApi = oneapi.Capabilities;
 
     pub fn unknown(target: Platform) Capabilities {
         return switch (target) {
             .cuda => .{ .cuda = null },
             .rocm => .{ .rocm = null },
+            .oneapi => .{ .oneapi = null },
             .cpu => .cpu,
             .tpu => .tpu,
             .neuron => .neuron,
-            .oneapi => .oneapi,
             .metal => .metal,
             .furiosa => .furiosa,
         };
@@ -39,7 +41,8 @@ pub const Capabilities = union(Platform) {
         return switch (self) {
             .cuda => |caps| .{ .cuda = Cuda.merge(caps, other.cuda) },
             .rocm => |caps| .{ .rocm = Rocm.merge(caps, other.rocm) },
-            .cpu, .tpu, .neuron, .oneapi, .metal, .furiosa => self,
+            .oneapi => |caps| .{ .oneapi = OneApi.merge(caps, other.oneapi) },
+            .cpu, .tpu, .neuron, .metal, .furiosa => self,
         };
     }
 };
@@ -49,6 +52,7 @@ test "capability merges keep backend tags when compute information is missing or
     for ([_]Case{
         .{ .known = .{ .cuda = .init(.sm90, .{}) }, .other = .{ .cuda = .init(.sm100, .{}) } },
         .{ .known = .{ .rocm = .init(.gfx942, .{}) }, .other = .{ .rocm = .init(.gfx950, .{}) } },
+        .{ .known = .{ .oneapi = .init(.pvc, .{}) }, .other = .{ .oneapi = .init(.bmg, .{}) } },
     }) |case| {
         const missing: Capabilities = .unknown(std.meta.activeTag(case.known));
         try std.testing.expectEqualDeep(case.known, case.known.merge(case.known));

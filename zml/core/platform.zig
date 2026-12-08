@@ -157,6 +157,7 @@ pub const Device = struct {
             .pjrt_desc = description,
             .capabilities = queryDeviceCapabilities(
                 platform.target,
+                description.kind(platform.pjrt_api),
                 description.attributes(platform.pjrt_api),
                 @intCast(pjrt_device_.localHardwareId(platform.pjrt_api)),
             ),
@@ -294,15 +295,46 @@ fn rocmHardwarePropertiesFromAttributes(attributes: []const pjrt.NamedValue, que
     return properties;
 }
 
-fn queryDeviceCapabilities(target: Target, attributes: []const pjrt.NamedValue, local_hardware_id: i32) Capabilities {
+fn oneapiHardwarePropertiesFromAttributes(attributes: []const pjrt.NamedValue) Capabilities.OneApi.Hardware.Properties {
+    var properties: Capabilities.OneApi.Hardware.Properties = .{};
+    for (attributes) |attribute| {
+        const value = switch (attribute.value()) {
+            .int64 => |value| std.math.cast(u64, value) orelse continue,
+            else => continue,
+        };
+        // PJRT uses zero for unavailable device-description properties.
+        if (value == 0) continue;
+        if (std.mem.eql(u8, attribute.name(), "core_count")) {
+            const count = std.math.cast(u32, value) orelse continue;
+            properties.coreCount = @min(properties.coreCount orelse count, count);
+        } else if (std.mem.eql(u8, attribute.name(), "shared_memory_per_block_optin")) {
+            const bytes = std.math.cast(u32, value) orelse continue;
+            properties.sharedMemoryPerWorkgroupLimit = @min(properties.sharedMemoryPerWorkgroupLimit orelse bytes, bytes);
+        } else if (std.mem.eql(u8, attribute.name(), "device_memory_bytes_limit")) {
+            properties.globalMemoryBytes = @min(properties.globalMemoryBytes orelse value, value);
+        }
+    }
+    return properties;
+}
+
+fn queryDeviceCapabilities(target: Target, device_kind: []const u8, attributes: []const pjrt.NamedValue, local_hardware_id: i32) Capabilities {
     const missing: Capabilities = .unknown(target);
     var capability_text: ?[]const u8 = null;
+    var vendor_id: ?u32 = null;
+    var device_id: ?u32 = null;
+    var ip_version: ?u32 = null;
     for (attributes) |attr| {
         if (std.mem.eql(u8, attr.name(), "compute_capability")) {
             capability_text = switch (attr.value()) {
                 .string => |value| value,
                 else => null,
             };
+        } else if (std.mem.eql(u8, attr.name(), "vendor_id")) {
+            vendor_id = hardwareIdAttribute(attr);
+        } else if (std.mem.eql(u8, attr.name(), "pci_device_id")) {
+            device_id = hardwareIdAttribute(attr);
+        } else if (std.mem.eql(u8, attr.name(), "ip_version")) {
+            ip_version = hardwareIdAttribute(attr);
         }
     }
     return switch (target) {
@@ -314,7 +346,28 @@ fn queryDeviceCapabilities(target: Target, attributes: []const pjrt.NamedValue, 
             Capabilities.Rocm.Compute.parse(capability_text orelse return missing) orelse return missing,
             rocmHardwarePropertiesFromAttributes(attributes, rocm.queryHardwareProperties(local_hardware_id) catch null),
         ) },
-        .cpu, .tpu, .neuron, .oneapi, .metal, .furiosa => missing,
+        .oneapi => blk: {
+            if (vendor_id) |vendor| if (vendor != 0x8086) return missing;
+            const compute = compute: {
+                // A reported but unrecognized numeric identifier must not fall back to branding.
+                if (ip_version) |ip| break :compute Capabilities.OneApi.Compute.fromIpVersion(ip) orelse return missing;
+                if (device_id) |id| break :compute Capabilities.OneApi.Compute.fromDeviceId(id) orelse return missing;
+                if (capability_text) |value| {
+                    if (Capabilities.OneApi.Compute.parse(value)) |cc| break :compute cc;
+                    if (!std.ascii.eqlIgnoreCase(value, "unknown") and value.len != 0) return missing;
+                }
+                break :compute Capabilities.OneApi.Compute.parseDeviceKind(device_kind) orelse return missing;
+            };
+            break :blk .{ .oneapi = .init(compute, oneapiHardwarePropertiesFromAttributes(attributes)) };
+        },
+        .cpu, .tpu, .neuron, .metal, .furiosa => missing,
+    };
+}
+
+fn hardwareIdAttribute(attr: pjrt.NamedValue) ?u32 {
+    return switch (attr.value()) {
+        .int64 => |value| std.math.cast(u32, value),
+        else => null,
     };
 }
 
@@ -1454,7 +1507,7 @@ test "CUDA hardware properties preserve missing values and PJRT resource partiti
 }
 
 test "ROCm device discovery retains partition capacities and rejects invalid properties" {
-    const reported = queryDeviceCapabilities(.rocm, &.{
+    const reported = queryDeviceCapabilities(.rocm, "", &.{
         .init(.string, "compute_capability", "gfx950:sramecc+:xnack-"),
         .init(.int64, "core_count", 32),
         .init(.int64, "shared_memory_per_block_optin", 64 * 1024),
@@ -1495,7 +1548,7 @@ test "ROCm device discovery retains partition capacities and rejects invalid pro
     }, null);
     try std.testing.expectEqualDeep(Capabilities.Rocm.Hardware.Properties{}, missing);
     for ([_][]const u8{ "", "unknown", "gfx999" }) |target| {
-        try std.testing.expectEqualDeep(Capabilities.unknown(.rocm), queryDeviceCapabilities(.rocm, &.{
+        try std.testing.expectEqualDeep(Capabilities.unknown(.rocm), queryDeviceCapabilities(.rocm, "", &.{
             .init(.string, "compute_capability", target),
             .init(.int64, "core_count", 32),
         }, -1));
@@ -1504,11 +1557,11 @@ test "ROCm device discovery retains partition capacities and rejects invalid pro
 
 test "device capability discovery handles unavailable queries and unexpected PJRT attributes" {
     // An invalid ordinal exercises driver failure without querying a real device.
-    try std.testing.expectEqualDeep(@as(Capabilities, .{ .cuda = .init(.sm103, .{}) }), queryDeviceCapabilities(.cuda, &.{
+    try std.testing.expectEqualDeep(@as(Capabilities, .{ .cuda = .init(.sm103, .{}) }), queryDeviceCapabilities(.cuda, "", &.{
         .init(.int64, "unrelated", 7),
         .init(.string, "compute_capability", "10.3"),
     }, -1));
-    const reported = queryDeviceCapabilities(.cuda, &.{
+    const reported = queryDeviceCapabilities(.cuda, "", &.{
         .init(.string, "compute_capability", "9.0"),
         .init(.int64, "core_count", 14),
         .init(.int64, "shared_memory_per_block_optin", 99 * 1024),
@@ -1517,14 +1570,14 @@ test "device capability discovery handles unavailable queries and unexpected PJR
     try std.testing.expectEqual(14, reported.cuda.?.hardware.properties.multiprocessorCount);
     try std.testing.expectEqual(99 * 1024, reported.cuda.?.hardware.limits.sharedMemoryPerBlockOptin);
     try std.testing.expectEqual(null, reported.cuda.?.hardware.properties.l2CacheBytes);
-    try std.testing.expectEqualDeep(@as(Capabilities, .{ .rocm = .init(.gfx950, .{}) }), queryDeviceCapabilities(.rocm, &.{
+    try std.testing.expectEqualDeep(@as(Capabilities, .{ .rocm = .init(.gfx950, .{}) }), queryDeviceCapabilities(.rocm, "", &.{
         .init(.string, "compute_capability", "gfx950:sramecc+:xnack-"),
     }, -1));
-    try std.testing.expectEqualDeep(Capabilities.unknown(.cuda), queryDeviceCapabilities(.cuda, &.{}, -1));
-    try std.testing.expectEqualDeep(Capabilities.unknown(.cuda), queryDeviceCapabilities(.cuda, &.{.init(.int64, "compute_capability", 100)}, -1));
-    try std.testing.expectEqualDeep(Capabilities.unknown(.cuda), queryDeviceCapabilities(.cuda, &.{.init(.string, "compute_capability", "99.0")}, -1));
+    try std.testing.expectEqualDeep(Capabilities.unknown(.cuda), queryDeviceCapabilities(.cuda, "", &.{}, -1));
+    try std.testing.expectEqualDeep(Capabilities.unknown(.cuda), queryDeviceCapabilities(.cuda, "", &.{.init(.int64, "compute_capability", 100)}, -1));
+    try std.testing.expectEqualDeep(Capabilities.unknown(.cuda), queryDeviceCapabilities(.cuda, "", &.{.init(.string, "compute_capability", "99.0")}, -1));
     inline for (.{ Target.cpu, Target.tpu, Target.neuron, Target.metal, Target.furiosa }) |target| {
-        try std.testing.expectEqualDeep(Capabilities.unknown(target), queryDeviceCapabilities(target, &.{}, -1));
+        try std.testing.expectEqualDeep(Capabilities.unknown(target), queryDeviceCapabilities(target, "", &.{}, -1));
     }
 }
 
@@ -1554,4 +1607,65 @@ test "platform capabilities aggregate devices before kernel selection" {
         second.capabilities = .{ .cuda = if (architecture) |cc| .init(cc, .{}) else null };
         try std.testing.expectEqualDeep(Capabilities.unknown(.cuda), capabilitiesFromDevices(.cuda, &.{ first, second, first }));
     }
+}
+
+test "oneAPI capabilities use the visible PJRT resources" {
+    const attributes: []const pjrt.NamedValue = comptime &.{
+        .init(.string, "compute_capability", "PVC"),
+        .init(.int64, "core_count", 32),
+        .init(.int64, "shared_memory_per_block_optin", 64 * 1024),
+        .init(.int64, "device_memory_bytes_limit", 16 * 1024 * 1024 * 1024),
+    };
+    const caps = queryDeviceCapabilities(.oneapi, "", attributes, -1).oneapi.?;
+    try std.testing.expectEqual(32, caps.hardware.properties.coreCount);
+    try std.testing.expectEqual(16 * 1024 * 1024 * 1024, caps.hardware.properties.globalMemoryBytes);
+    try std.testing.expectEqual(64 * 1024, caps.hardware.limits.sharedMemoryPerWorkgroup);
+    try std.testing.expectEqual(128 * 1024, caps.hardware.limits.sharedMemoryPerCore);
+    // Invalid values do not become device facts or erase an earlier report.
+    const invalid: []const pjrt.NamedValue = comptime &.{
+        .init(.string, "core_count", "32"),
+        .init(.int64, "core_count", -1),
+        .init(.int64, "core_count", 0),
+        .init(.int64, "core_count", 1 << 40),
+        .init(.int64, "shared_memory_per_block_optin", -1),
+        .init(.int64, "shared_memory_per_block_optin", 0),
+        .init(.int64, "shared_memory_per_block_optin", 1 << 40),
+        .init(.int64, "device_memory_bytes_limit", -1),
+        .init(.int64, "device_memory_bytes_limit", 0),
+    };
+    try std.testing.expectEqualDeep(Capabilities.OneApi.Hardware.Properties{}, oneapiHardwarePropertiesFromAttributes(invalid));
+    try std.testing.expectEqualDeep(caps.hardware.properties, oneapiHardwarePropertiesFromAttributes(attributes ++ invalid));
+    const larger: []const pjrt.NamedValue = comptime &.{
+        .init(.int64, "core_count", 64),
+        .init(.int64, "shared_memory_per_block_optin", 128 * 1024),
+        .init(.int64, "device_memory_bytes_limit", 32 * 1024 * 1024 * 1024),
+    };
+    try std.testing.expectEqualDeep(caps.hardware.properties, oneapiHardwarePropertiesFromAttributes(attributes ++ larger));
+}
+
+test "oneAPI capability discovery prefers hardware identifiers" {
+    try std.testing.expectEqualDeep(@as(Capabilities, .{ .oneapi = .init(.lnl, .{}) }), queryDeviceCapabilities(.oneapi, "Intel(R) Arc(TM) Graphics", &.{
+        .init(.string, "compute_capability", "unknown"),
+        .init(.int64, "vendor_id", 0x8086),
+        .init(.int64, "pci_device_id", 0x64a0),
+    }, -1));
+    try std.testing.expectEqualDeep(@as(Capabilities, .{ .oneapi = .init(.ptl, .{}) }), queryDeviceCapabilities(.oneapi, "Intel Arc B580", &.{
+        .init(.int64, "ip_version", 0x07800004),
+    }, -1));
+    try std.testing.expectEqualDeep(@as(Capabilities, .{ .oneapi = .init(.pvc, .{}) }), queryDeviceCapabilities(.oneapi, "", &.{
+        .init(.string, "compute_capability", "PVC"),
+    }, -1));
+    try std.testing.expectEqualDeep(@as(Capabilities, .{ .oneapi = .init(.bmg, .{}) }), queryDeviceCapabilities(.oneapi, "Intel(R) Arc(TM) B580 Graphics", &.{
+        .init(.string, "compute_capability", "unknown"),
+    }, -1));
+    try std.testing.expectEqualDeep(Capabilities.unknown(.oneapi), queryDeviceCapabilities(.oneapi, "Intel Arc B580", &.{
+        .init(.int64, "ip_version", 0x0500c000),
+    }, -1));
+    try std.testing.expectEqualDeep(Capabilities.unknown(.oneapi), queryDeviceCapabilities(.oneapi, "Intel Arc B580", &.{
+        .init(.int64, "vendor_id", 0x1002),
+    }, -1));
+    try std.testing.expectEqualDeep(Capabilities.unknown(.oneapi), queryDeviceCapabilities(.oneapi, "Intel Arc B580", &.{
+        .init(.string, "compute_capability", "FUTURE"),
+    }, -1));
+    try std.testing.expectEqualDeep(Capabilities.unknown(.oneapi), queryDeviceCapabilities(.oneapi, "Intel(R) Arc(TM) Graphics", &.{}, -1));
 }
