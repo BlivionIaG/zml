@@ -1022,16 +1022,16 @@ const DispatchSpans = struct {
     spans: []DispatchSpan,
     mirror_writers: []usize,
 
-    /// `writer_by_device[i]` is the shard writer of the `i`-th device in mesh
-    /// canonical order, or null when that device belongs to another process.
-    fn init(allocator: std.mem.Allocator, shape: Shape, writer_by_device: []const ?usize) !DispatchSpans {
+    /// `local_writer_by_mesh_index[m]` is this process's shard writer for the
+    /// device at `mesh_index` `m`, or null when another process owns that device.
+    fn init(allocator: std.mem.Allocator, shape: Shape, local_writer_by_mesh_index: []const ?usize) !DispatchSpans {
         const placement = try Sharding.Placement.init(&shape);
         const ordered_devices = placement.mesh().?.devicesInCanonicalOrder();
-        std.debug.assert(writer_by_device.len == ordered_devices.len);
+        std.debug.assert(local_writer_by_mesh_index.len == ordered_devices.len);
 
         var placement_span_count: usize = 0;
-        for (0..ordered_devices.len) |device_index| {
-            placement_span_count += placementSpanCount(shape, placement.slices(device_index, shape).constSlice());
+        for (0..ordered_devices.len) |mesh_index| {
+            placement_span_count += placementSpanCount(shape, placement.slices(mesh_index, shape).constSlice());
         }
 
         var placement_spans: std.ArrayList(PlacementSpan) = try .initCapacity(allocator, placement_span_count);
@@ -1039,8 +1039,8 @@ const DispatchSpans = struct {
 
         const byte_strides = shape.computeByteStrides();
 
-        for (writer_by_device, 0..) |writer_index, device_index| {
-            appendShardPlacementSpans(&placement_spans, shape, placement.slices(device_index, shape).constSlice(), byte_strides.constSlice(), writer_index);
+        for (local_writer_by_mesh_index, 0..) |writer_index, mesh_index| {
+            appendShardPlacementSpans(&placement_spans, shape, placement.slices(mesh_index, shape).constSlice(), byte_strides.constSlice(), writer_index);
         }
 
         std.debug.assert(placement_spans.items.len == placement_span_count);
@@ -1277,9 +1277,9 @@ const DirectMemoryWriter = struct {
         var shard_writers = try allocator.alloc(DirectShardWriter, platform.devices.len);
         errdefer allocator.free(shard_writers);
 
-        const writer_by_device = try allocator.alloc(?usize, ordered_devices.len);
-        defer allocator.free(writer_by_device);
-        @memset(writer_by_device, null);
+        const local_writer_by_mesh_index = try allocator.alloc(?usize, ordered_devices.len);
+        defer allocator.free(local_writer_by_mesh_index);
+        @memset(local_writer_by_mesh_index, null);
 
         var initialized: usize = 0;
         errdefer for (shard_writers[0..initialized]) |*writer| {
@@ -1297,12 +1297,12 @@ const DirectMemoryWriter = struct {
             initialized += 1;
 
             pjrt_buffers.appendAssumeCapacity(shard_writers[i].pjrt_buffer);
-            writer_by_device[device.mesh_index] = i;
+            local_writer_by_mesh_index[device.mesh_index] = i;
         }
 
         buffer.* = .fromPjrtBuffers(platform, shape, pjrt_buffers.constSlice());
 
-        const dispatch_spans: DispatchSpans = try .init(allocator, placed_shape, writer_by_device);
+        const dispatch_spans: DispatchSpans = try .init(allocator, placed_shape, local_writer_by_mesh_index);
         errdefer dispatch_spans.deinit(allocator);
 
         var self: DirectMemoryWriter = .{
