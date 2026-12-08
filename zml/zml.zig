@@ -25,6 +25,7 @@ pub const exe = core.exe;
 pub const Exe = core.Exe;
 pub const FnExe = core.FnExe;
 pub const floats = core.floats;
+pub const glp = @import("zml/glp");
 pub const io = core.io;
 pub const kernel = core.kernel;
 pub const moe = @import("zml/kernels/moe");

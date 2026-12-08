@@ -19,6 +19,7 @@ zig_library(
         "//stdx",
         "//zml/attention:options",
         "//zml/constants",
+        "//zml/glp",
         "//zml/core",
         "//zml/kernels/flash_attention",
         "//zml/kernels/moe",
