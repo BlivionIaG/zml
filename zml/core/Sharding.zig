@@ -3195,7 +3195,7 @@ test "Placement owns dimensions and byte steps across copies" {
     original.local_dims.buffer[0] = 99;
     original.byte_steps[0] = 100;
     try std.testing.expectEqualSlices(i64, &.{ 3, 5 }, copied.local_dims.constSlice());
-    try std.testing.expectEqualSlices(u64, &.{ 60, 0, 0, 0 }, &copied.byte_steps);
+    try std.testing.expectEqualSlices(u64, &.{ 60, 0, 0, 0, 0 }, &copied.byte_steps);
     const source = Shape.init(.{ .m = 3, .n = 5 }, .f32);
     try std.testing.expect(copied.localShape(source).eqlWithTags(source));
     var data: [3 * 5 * 4]u8 = undefined;
