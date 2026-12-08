@@ -1223,8 +1223,8 @@ const DispatchSpans = struct {
 //
 // Only devices owned by this process get a shard writer. Bytes of spans owned
 // by remote devices only are still read, then dropped at commit. A window that
-// starts in such a span has no destination buffer, so it is backed by a block
-// from the pool (`discard_block`), held until the next local window.
+// starts in such a span has no destination buffer, so it is backed by
+// `discard_buffer`, a host scratch buffer outside the DMA pools.
 const DirectMemoryWriter = struct {
     allocator: std.mem.Allocator,
     shard_writers: []DirectShardWriter,
@@ -1235,17 +1235,18 @@ const DirectMemoryWriter = struct {
     // Global tensor byte offset already scattered into shard writers.
     byte_cursor: usize = 0,
     // Shard writer whose DMA buffer is currently exposed as `interface.buffer`,
-    // or null when the window is empty or backed by `discard_block`.
+    // or null when the window is empty or backed by `discard_buffer`.
     active_writer_index: ?usize = null,
     // Start offset of new reader bytes inside the active shard writer buffer.
     window_start: usize = 0,
     // Logical maximum public alias window before forcing a cross-shard flush fence.
     dma_chunk_size: usize,
     shard_progress: ?[]ShardProgress = null,
-    // Pool block backing windows that start in a remote-only span. Taken from
-    // the pool of `shard_writers[0]`.
+    // Backs windows that start in a remote-only span; `dma_chunk_size` bytes,
+    // allocated on first use. Kept out of the DMA pools so it never takes a
+    // block a shard writer is waiting for.
     // TODO(erwan/brabier): Rework IO so that we don't need this
-    discard_block: ?[]u8 = null,
+    discard_buffer: ?[]u8 = null,
     interface: std.Io.Writer,
 
     pub fn init(
@@ -1324,7 +1325,7 @@ const DirectMemoryWriter = struct {
 
     pub fn deinit(self: *DirectMemoryWriter) void {
         self.setProgress(null);
-        self.releaseDiscardBlock();
+        if (self.discard_buffer) |discard_buffer| self.allocator.free(discard_buffer);
         for (self.shard_writers) |*writer| {
             writer.deinit();
         }
@@ -1419,15 +1420,7 @@ const DirectMemoryWriter = struct {
             }
         }
 
-        self.releaseDiscardBlock();
         self.interface = .failing;
-    }
-
-    fn releaseDiscardBlock(self: *DirectMemoryWriter) void {
-        const block = self.discard_block orelse return;
-        const writer = &self.shard_writers[0];
-        writer.pool.put(writer.io, block);
-        self.discard_block = null;
     }
 
     fn rebase(w: *std.Io.Writer, preserve: usize, capacity: usize) std.Io.Writer.Error!void {
@@ -1548,7 +1541,6 @@ const DirectMemoryWriter = struct {
         // so only newly advanced bytes are scattered on the next commit.
         const next_span = self.dispatch_spans.spans[self.span_index];
         const backing = if (next_span.primary_writer) |primary_index| backing: {
-            self.releaseDiscardBlock();
             const next_writer = &self.shard_writers[primary_index];
             self.active_writer_index = primary_index;
             self.window_start = next_writer.interface.end;
@@ -1569,21 +1561,20 @@ const DirectMemoryWriter = struct {
         self.interface.end = self.window_start;
     }
 
-    // Returns the discard block, the memory for a window over bytes that will
-    // be dropped.
+    // Returns the memory for a window over bytes that will be dropped. Windows
+    // are clamped to the chunk boundary, so `dma_chunk_size` bytes are enough.
     fn discardWindow(self: *DirectMemoryWriter) std.Io.Writer.Error![]u8 {
-        const block = self.discard_block orelse block: {
-            const writer = &self.shard_writers[0];
-            const block = writer.pool.get(writer.allocator, writer.io) catch |err| {
-                log.err("unable to get a discard buffer from the pool: {any}", .{err});
+        const discard_buffer = self.discard_buffer orelse discard_buffer: {
+            const discard_buffer = self.allocator.alloc(u8, self.dma_chunk_size) catch |err| {
+                log.err("unable to allocate a discard buffer: {any}", .{err});
                 return std.Io.Writer.Error.WriteFailed;
             };
-            self.discard_block = block;
-            break :block block;
+            self.discard_buffer = discard_buffer;
+            break :discard_buffer discard_buffer;
         };
         self.active_writer_index = null;
         self.window_start = 0;
-        return block;
+        return discard_buffer;
     }
 };
 
