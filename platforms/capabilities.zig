@@ -2,6 +2,7 @@
 const std = @import("std");
 
 const cuda = @import("platforms/cuda");
+const rocm = @import("platforms/rocm");
 
 const Platform = @import("platforms.zig").Platform;
 
@@ -10,7 +11,7 @@ const Platform = @import("platforms.zig").Platform;
 pub const Capabilities = union(Platform) {
     cpu: void,
     cuda: ?cuda.Capabilities,
-    rocm: void,
+    rocm: ?rocm.Capabilities,
     tpu: void,
     neuron: void,
     oneapi: void,
@@ -18,12 +19,13 @@ pub const Capabilities = union(Platform) {
     furiosa: void,
 
     pub const Cuda = cuda.Capabilities;
+    pub const Rocm = rocm.Capabilities;
 
     pub fn unknown(target: Platform) Capabilities {
         return switch (target) {
             .cuda => .{ .cuda = null },
+            .rocm => .{ .rocm = null },
             .cpu => .cpu,
-            .rocm => .rocm,
             .tpu => .tpu,
             .neuron => .neuron,
             .oneapi => .oneapi,
@@ -36,7 +38,8 @@ pub const Capabilities = union(Platform) {
         std.debug.assert(std.meta.activeTag(self) == std.meta.activeTag(other));
         return switch (self) {
             .cuda => |caps| .{ .cuda = Cuda.merge(caps, other.cuda) },
-            .cpu, .rocm, .tpu, .neuron, .oneapi, .metal, .furiosa => self,
+            .rocm => |caps| .{ .rocm = Rocm.merge(caps, other.rocm) },
+            .cpu, .tpu, .neuron, .oneapi, .metal, .furiosa => self,
         };
     }
 };
@@ -45,6 +48,7 @@ test "capability merges keep backend tags when compute information is missing or
     const Case = struct { known: Capabilities, other: Capabilities };
     for ([_]Case{
         .{ .known = .{ .cuda = .init(.sm90, .{}) }, .other = .{ .cuda = .init(.sm100, .{}) } },
+        .{ .known = .{ .rocm = .init(.gfx942, .{}) }, .other = .{ .rocm = .init(.gfx950, .{}) } },
     }) |case| {
         const missing: Capabilities = .unknown(std.meta.activeTag(case.known));
         try std.testing.expectEqualDeep(case.known, case.known.merge(case.known));

@@ -75,6 +75,7 @@ zig_library(
         "//pjrt",
         "//platforms",
         "//platforms/cuda",
+        "//platforms/rocm",
         "//stdx",
         "//upb",
         "//vfs",

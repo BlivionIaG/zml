@@ -7,6 +7,7 @@ const constants = @import("zml/constants");
 const cuda = @import("platforms/cuda");
 const pjrt = @import("pjrt");
 const profiler_ = @import("zml/profiling").profiler;
+const rocm = @import("platforms/rocm");
 const stdx = @import("stdx");
 pub const Target = @import("platforms").Platform;
 
@@ -271,6 +272,28 @@ fn cudaHardwarePropertiesFromAttributes(attributes: []const pjrt.NamedValue, que
     return device;
 }
 
+fn rocmHardwarePropertiesFromAttributes(attributes: []const pjrt.NamedValue, queried: ?Capabilities.Rocm.Hardware.Properties) Capabilities.Rocm.Hardware.Properties {
+    var properties = queried orelse Capabilities.Rocm.Hardware.Properties{};
+    for (attributes) |attribute| {
+        const value = switch (attribute.value()) {
+            .int64 => |value| std.math.cast(u64, value) orelse continue,
+            else => continue,
+        };
+        // PJRT uses zero for unavailable device-description properties.
+        if (value == 0) continue;
+        if (std.mem.eql(u8, attribute.name(), "core_count")) {
+            const count = std.math.cast(u32, value) orelse continue;
+            properties.multiprocessorCount = @min(properties.multiprocessorCount orelse count, count);
+        } else if (std.mem.eql(u8, attribute.name(), "shared_memory_per_block_optin")) {
+            const bytes = std.math.cast(u32, value) orelse continue;
+            properties.sharedMemoryPerBlockLimit = @min(properties.sharedMemoryPerBlockLimit orelse bytes, bytes);
+        } else if (std.mem.eql(u8, attribute.name(), "device_memory_bytes_limit")) {
+            properties.globalMemoryBytes = @min(properties.globalMemoryBytes orelse value, value);
+        }
+    }
+    return properties;
+}
+
 fn queryDeviceCapabilities(target: Target, attributes: []const pjrt.NamedValue, local_hardware_id: i32) Capabilities {
     const missing: Capabilities = .unknown(target);
     var capability_text: ?[]const u8 = null;
@@ -287,7 +310,11 @@ fn queryDeviceCapabilities(target: Target, attributes: []const pjrt.NamedValue, 
             Capabilities.Cuda.Compute.parse(capability_text orelse return missing) orelse return missing,
             cudaHardwarePropertiesFromAttributes(attributes, cuda.queryHardwareProperties(local_hardware_id) catch null),
         ) },
-        .cpu, .rocm, .tpu, .neuron, .oneapi, .metal, .furiosa => missing,
+        .rocm => .{ .rocm = .init(
+            Capabilities.Rocm.Compute.parse(capability_text orelse return missing) orelse return missing,
+            rocmHardwarePropertiesFromAttributes(attributes, rocm.queryHardwareProperties(local_hardware_id) catch null),
+        ) },
+        .cpu, .tpu, .neuron, .oneapi, .metal, .furiosa => missing,
     };
 }
 
@@ -960,73 +987,6 @@ fn initFlashinferCutlass(platform: *Platform, io: std.Io) !void {
     platform.state.cuda.flashinfer_cutlass_moe_runners = runners;
 }
 
-pub const rocm = struct {
-    pub const ComputeCapability = enum {
-        /// CDNA1: MI100.
-        gfx908,
-        /// CDNA2: MI200 series.
-        gfx90a,
-        /// CDNA3: MI300 series.
-        gfx942,
-        /// CDNA4: MI350 series.
-        gfx950,
-        /// RDNA2: RX 6000 series.
-        gfx1030,
-        /// RDNA3 (Navi 31): RX 7900 series.
-        gfx1100,
-        /// RDNA3 (Navi 32): RX 7800 and RX 7700 series.
-        gfx1101,
-        /// RDNA3 (Navi 33): RX 7600 series.
-        gfx1102,
-        /// RDNA3 APU: Phoenix.
-        gfx1103,
-        /// RDNA3.5: newer Ryzen AI APUs.
-        gfx1150,
-        /// RDNA4 (Navi 44): RX 9060 family.
-        gfx1200,
-        /// RDNA4 (Navi 48): RX 9070 family.
-        gfx1201,
-
-        pub const Architecture = enum {
-            cdna1,
-            cdna2,
-            cdna3,
-            cdna4,
-            rdna2,
-            rdna3,
-            rdna3_5,
-            rdna4,
-        };
-
-        pub fn architecture(self: ComputeCapability) Architecture {
-            return switch (self) {
-                .gfx908 => .cdna1,
-                .gfx90a => .cdna2,
-                .gfx942 => .cdna3,
-                .gfx950 => .cdna4,
-                .gfx1030 => .rdna2,
-                .gfx1100, .gfx1101, .gfx1102, .gfx1103 => .rdna3,
-                .gfx1150 => .rdna3_5,
-                .gfx1200, .gfx1201 => .rdna4,
-            };
-        }
-    };
-
-    /// Assumes homogeneous devices.
-    pub fn computeCapability(platform: *const zml.Platform) ?ComputeCapability {
-        stdx.debug.assert(platform.target == .rocm, "computeCapability expects .rocm platform, got {}", .{platform.target});
-        const device = platform.pjrt_client.devices(platform.pjrt_api)[0];
-        const description = device.getDescription(platform.pjrt_api);
-
-        const attributes = description.attributes(platform.pjrt_api);
-        return for (attributes) |attr| {
-            if (std.mem.eql(u8, attr.name(), "compute_capability")) {
-                break std.meta.stringToEnum(ComputeCapability, std.mem.sliceTo(attr.value().string, ':'));
-            }
-        } else null;
-    }
-};
-
 pub const tpu = struct {
     /// Hardware properties for each TPU generation and variant.
     /// Capacities, compute resources, and peak rates are per TensorCore, including
@@ -1493,6 +1453,55 @@ test "CUDA hardware properties preserve missing values and PJRT resource partiti
     try std.testing.expectEqualDeep(Capabilities.Cuda.Hardware.Properties{}, missing);
 }
 
+test "ROCm device discovery retains partition capacities and rejects invalid properties" {
+    const reported = queryDeviceCapabilities(.rocm, &.{
+        .init(.string, "compute_capability", "gfx950:sramecc+:xnack-"),
+        .init(.int64, "core_count", 32),
+        .init(.int64, "shared_memory_per_block_optin", 64 * 1024),
+        .init(.int64, "device_memory_bytes_limit", 36 * 1024 * 1024 * 1024),
+    }, -1).rocm.?;
+    try std.testing.expectEqual(Capabilities.Rocm.Compute.gfx950, reported.compute);
+    try std.testing.expectEqual(32, reported.hardware.properties.multiprocessorCount);
+    try std.testing.expectEqual(36 * 1024 * 1024 * 1024, reported.hardware.properties.globalMemoryBytes);
+    try std.testing.expectEqual(64 * 1024, reported.hardware.limits.sharedMemoryPerBlock);
+    try std.testing.expectEqual(null, reported.hardware.properties.xccCount);
+    try std.testing.expectEqual(null, reported.hardware.properties.l2CacheBytes);
+
+    const measured = rocmHardwarePropertiesFromAttributes(&.{
+        .init(.int64, "core_count", 32),
+        .init(.int64, "shared_memory_per_block_optin", 64 * 1024),
+        .init(.int64, "device_memory_bytes_limit", 36 * 1024 * 1024 * 1024),
+    }, .{
+        .multiprocessorCount = 256,
+        .sharedMemoryPerBlockLimit = 160 * 1024,
+        .globalMemoryBytes = 288 * 1024 * 1024 * 1024,
+        .l2CacheBytes = 32 * 1024 * 1024,
+        .asyncEngineCount = 0,
+    });
+    try std.testing.expectEqual(32, measured.multiprocessorCount);
+    try std.testing.expectEqual(64 * 1024, measured.sharedMemoryPerBlockLimit);
+    try std.testing.expectEqual(36 * 1024 * 1024 * 1024, measured.globalMemoryBytes);
+    try std.testing.expectEqual(32 * 1024 * 1024, measured.l2CacheBytes);
+    try std.testing.expectEqual(0, measured.asyncEngineCount);
+
+    const missing = rocmHardwarePropertiesFromAttributes(&.{
+        .init(.string, "core_count", "32"),
+        .init(.int64, "core_count", -1),
+        .init(.int64, "core_count", 0),
+        .init(.int64, "core_count", 1 << 40),
+        .init(.int64, "shared_memory_per_block_optin", 1 << 40),
+        .init(.int64, "shared_memory_per_block_optin", 0),
+        .init(.int64, "device_memory_bytes_limit", -1),
+    }, null);
+    try std.testing.expectEqualDeep(Capabilities.Rocm.Hardware.Properties{}, missing);
+    for ([_][]const u8{ "", "unknown", "gfx999" }) |target| {
+        try std.testing.expectEqualDeep(Capabilities.unknown(.rocm), queryDeviceCapabilities(.rocm, &.{
+            .init(.string, "compute_capability", target),
+            .init(.int64, "core_count", 32),
+        }, -1));
+    }
+}
+
 test "device capability discovery handles unavailable queries and unexpected PJRT attributes" {
     // An invalid ordinal exercises driver failure without querying a real device.
     try std.testing.expectEqualDeep(@as(Capabilities, .{ .cuda = .init(.sm103, .{}) }), queryDeviceCapabilities(.cuda, &.{
@@ -1508,6 +1517,9 @@ test "device capability discovery handles unavailable queries and unexpected PJR
     try std.testing.expectEqual(14, reported.cuda.?.hardware.properties.multiprocessorCount);
     try std.testing.expectEqual(99 * 1024, reported.cuda.?.hardware.limits.sharedMemoryPerBlockOptin);
     try std.testing.expectEqual(null, reported.cuda.?.hardware.properties.l2CacheBytes);
+    try std.testing.expectEqualDeep(@as(Capabilities, .{ .rocm = .init(.gfx950, .{}) }), queryDeviceCapabilities(.rocm, &.{
+        .init(.string, "compute_capability", "gfx950:sramecc+:xnack-"),
+    }, -1));
     try std.testing.expectEqualDeep(Capabilities.unknown(.cuda), queryDeviceCapabilities(.cuda, &.{}, -1));
     try std.testing.expectEqualDeep(Capabilities.unknown(.cuda), queryDeviceCapabilities(.cuda, &.{.init(.int64, "compute_capability", 100)}, -1));
     try std.testing.expectEqualDeep(Capabilities.unknown(.cuda), queryDeviceCapabilities(.cuda, &.{.init(.string, "compute_capability", "99.0")}, -1));
