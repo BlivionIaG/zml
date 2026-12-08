@@ -106,23 +106,24 @@ pub const Exe = struct {
         buffers: []const [*]*pjrt.Buffer,
         raw_buffers: []const *pjrt.Buffer,
 
-        num_devices: usize,
+        /// Number of per-device argument lists PJRT executes on in this process.
+        local_device_count: usize,
 
-        pub fn init(allocator: std.mem.Allocator, count: usize, num_devices: usize) !FlatBuffers {
-            const raw_buffers = try allocator.alloc(*pjrt.Buffer, num_devices * count);
+        pub fn init(allocator: std.mem.Allocator, count: usize, local_device_count: usize) !FlatBuffers {
+            const raw_buffers = try allocator.alloc(*pjrt.Buffer, local_device_count * count);
             errdefer allocator.free(raw_buffers);
 
-            const buffers = try allocator.alloc([*]*pjrt.Buffer, num_devices);
+            const buffers = try allocator.alloc([*]*pjrt.Buffer, local_device_count);
             errdefer allocator.free(buffers);
 
-            for (0..num_devices) |i| {
+            for (0..local_device_count) |i| {
                 buffers[i] = raw_buffers[i * count ..].ptr;
             }
 
             return .{
                 .buffers = buffers,
                 .raw_buffers = raw_buffers,
-                .num_devices = num_devices,
+                .local_device_count = local_device_count,
             };
         }
 
@@ -175,7 +176,7 @@ pub const Exe = struct {
                         .{ context_.current_index, context_.self.expected_shapes[context_.current_index], buffer.shape() },
                     );
 
-                    const expected = context_.self.flat_buffers.num_devices;
+                    const expected = context_.self.flat_buffers.local_device_count;
                     const shard_count = buffer._shards.len;
 
                     stdx.debug.assert(
@@ -207,7 +208,7 @@ pub const Exe = struct {
                 fn cb(context_: *LocalContext, buffer: *const Buffer) void {
                     stdx.debug.assert(context_.self.expected_shapes[context_.current_index].eql(buffer.shape()), "Expected argument {} to have shape {f}, got {f}", .{ context_.current_index, context_.self.expected_shapes[context_.current_index], buffer.shape() });
 
-                    stdx.debug.assert(buffer._shards.len == context_.self.flat_buffers.num_devices, "Argument {} has {d} shards but executable expects {d}", .{ context_.current_index, buffer._shards.len, context_.self.flat_buffers.num_devices });
+                    stdx.debug.assert(buffer._shards.len == context_.self.flat_buffers.local_device_count, "Argument {} has {d} shards but executable expects {d}", .{ context_.current_index, buffer._shards.len, context_.self.flat_buffers.local_device_count });
                     for (context_.self.shard_indices, 0..) |shard_index, device_index| {
                         context_.self.flat_buffers.buffers[device_index][context_.current_index] = buffer._shards.get(shard_index);
                     }
