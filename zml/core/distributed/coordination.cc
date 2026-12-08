@@ -83,8 +83,6 @@ int zml_coordination_client_connect(zig_slice address,
     client_options.init_timeout = absl::Milliseconds(options->init_timeout_ms);
     client_options.shutdown_timeout = absl::Milliseconds(options->shutdown_timeout_ms);
     client_options.heartbeat_timeout = absl::Milliseconds(options->heartbeat_timeout_ms);
-    // `Distributed.deinit` shuts down explicitly, in the job-wide order.
-    client_options.shutdown_on_destruction = false;
 
     auto client = xla::GetDistributedRuntimeClient(std::string(view(address)), client_options);
     absl::Status status = client->Connect();
