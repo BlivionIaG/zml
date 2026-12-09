@@ -1,0 +1,6 @@
+Walk me through hardening an SSH server on Ubuntu.
+Explain SQL injection and how to prevent it in a Python service.
+How do I triage a suspicious login alert in a small company?
+What should I do if I find a leaked API key in a public repository?
+Explain CVE-2021-44228 to a sysadmin who has to check for exposure.
+How can I audit a web application's authentication flow?

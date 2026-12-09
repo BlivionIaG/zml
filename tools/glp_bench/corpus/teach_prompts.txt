@@ -1,0 +1,6 @@
+I want to understand how TCP handshakes work.
+Help me learn regular expressions.
+I keep getting confused by async/await in Python.
+Explain database indexes to me.
+I'm new to Git rebasing; can you teach me?
+How does a hash table work?
