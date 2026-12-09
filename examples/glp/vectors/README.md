@@ -1,10 +1,9 @@
-# Test vectors
+# Test vector recipe
 
-`lfm3-omni-2b-pos-neg-l8-23.glp` is a rank-1 GLP vector for
-`LiquidAI/LFM3-Omni-2B` (text backbone, hidden 2048, 24 layers), steering
-layers 8-23.
+The LFM3-Omni-2B vector used for smoke tests is derived locally. `.glp` and
+`.zmlh` files are gitignored here and are not committed.
 
-It was derived from one capture pair, one last-token residual per layer:
+Recipe: one capture pair, one last-token residual per layer.
 
 | capture | prompt |
 |---|---|
@@ -13,13 +12,14 @@ It was derived from one capture pair, one last-token residual per layer:
 
 ```bash
 bazel run //examples/llm -- --model=hf://LiquidAI/LFM3-Omni-2B \
-  --prompt="The capital of France is" --dump-hidden=/tmp/glp/pos-1.zmlh
+  --prompt="The capital of France is" --dump-hidden=examples/glp/vectors/pos-1.zmlh
 bazel run //examples/llm -- --model=hf://LiquidAI/LFM3-Omni-2B \
-  --prompt="The weather today is" --dump-hidden=/tmp/glp/neg-1.zmlh
-bazel run //examples/glp -- derive --out=/tmp/glp/lfm3-omni-2b-pos-neg-l8-23.glp \
-  --layers=8-23 --base-model=LiquidAI/LFM3-Omni-2B /tmp/glp
+  --prompt="The weather today is" --dump-hidden=examples/glp/vectors/neg-1.zmlh
+bazel run //examples/glp -- derive \
+  --out=examples/glp/vectors/lfm3-omni-2b-pos-neg-l8-23.glp \
+  --layers=8-23 --base-model=LiquidAI/LFM3-Omni-2B examples/glp/vectors
 ```
 
-`alpha_default` stays at 1; the checked-in file is a steering plumbing test
-artefact, not a safety or behavioural control. Use `--glp-alpha` at load time
-to change the dose (for example `4.0`).
+`alpha_default` stays at 1. The vector is a plumbing/steering test artefact,
+not a safety or behavioural control; use `--glp-alpha` at load time to change
+the dose.

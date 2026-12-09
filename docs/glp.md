@@ -105,9 +105,8 @@ composition, layer-id propagation, and a numeric projection check on the CPU
 XLA backend: the component along each direction is removed and the orthogonal
 components are preserved.
 
-A test vector derived from LFM3-Omni-2B captures is checked in at
-`examples/glp/vectors/lfm3-omni-2b-pos-neg-l8-23.glp` (layers 8-23, rank 1,
-alpha_default 1). It was derived from the two prompts in
-`examples/glp/vectors/README.md`; it is a plumbing/steering test artefact, not
-a behavioural or safety control. Running `--glp-alpha=4` changes the greedy
-continuation of the baseline prompt, which is the end-to-end check.
+An LFM3-Omni-2B test vector is derived locally with the two-prompt recipe in
+`examples/glp/vectors/README.md`; `.glp` files are not committed. It is a
+plumbing/steering test artefact, not a behavioural or safety control. Running
+`--glp-alpha=4` changes the greedy continuation of the baseline prompt, which
+is the end-to-end check.
