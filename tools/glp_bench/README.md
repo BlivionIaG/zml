@@ -21,6 +21,7 @@ below is Apple Silicon/Metal with flash attention).
 ./bazel.sh build -c opt --//platforms:metal=true //examples/llm:llm //examples/glp:glp
 
 # 2. Derive vectors from the contrast corpora (~6 prompts x 2 prefixes each)
+#    This writes vectors/*.glp (gitignored; no binaries are committed).
 python3 tools/glp_bench/derive.py cyber teach \
   --model=/path/to/LFM3-Omni-2B
 
