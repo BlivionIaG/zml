@@ -33,7 +33,6 @@ pub const Chat = struct {
     /// Recompute the full prefill every step instead of running the
     /// incremental decode graph.
     recompute: bool = false,
-    /// Stop after this many generated tokens.
     step_limit: ?usize = null,
 
     pub fn init(

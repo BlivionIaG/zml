@@ -33,17 +33,14 @@ const Args = struct {
     prefill: []const u8 = "",
     /// Recompute prefill each decode step (bypasses KV/conv decode cache).
     recompute_decode: bool = false,
-    /// Stop after this many generated tokens.
     decode_steps: ?usize = null,
     /// Number of CPU PJRT devices. The default of 4 shards the model and adds
     /// cross-device collectives per layer; a single device is much faster for
     /// one-model serving on a workstation.
     cpu_devices: u32 = 1,
-    /// Force a PJRT target instead of auto-selecting the first available one.
     platform: ?[]const u8 = null,
     /// Run every line of this file as an independent prompt in one process.
     prompts_file: ?[]const u8 = null,
-    /// Write batch results as JSONL instead of stdout.
     output_jsonl: ?[]const u8 = null,
 
     pub const help =
