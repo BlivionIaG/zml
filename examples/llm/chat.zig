@@ -26,8 +26,15 @@ pub const Chat = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     platform: *const zml.Platform,
+    tokenizer: zml.tokenizer.Tokenizer,
     session: models.Session,
     tokens: std.ArrayList(u32),
+
+    /// Debug: recompute the full prefill every step instead of running the
+    /// incremental decode graph. Isolates cache bugs from model math.
+    recompute: bool = false,
+    /// Debug: stop after this many generated tokens (step-1 activation diffs).
+    step_limit: ?usize = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -52,6 +59,7 @@ pub const Chat = struct {
             .allocator = allocator,
             .io = io,
             .platform = platform,
+            .tokenizer = tokenizer,
             .session = session,
             .tokens = tokens,
         };
@@ -66,15 +74,35 @@ pub const Chat = struct {
         profile: bool = false,
     };
 
+    pub const RunResult = struct {
+        generated_tokens: usize,
+        decode_ns: i128,
+    };
+
     pub fn runOnce(self: *Chat, prompt: []const u8, opts: RunOnceOptions) !void {
-        const prompt_tokens = try self.session.tokenizePrompt(self.allocator, prompt);
+        var stdout = std.Io.File.stdout().writerStreaming(self.io, &.{});
+        defer stdout.interface.flush() catch {};
+        _ = try self.runOnceTo(prompt, "", &stdout.interface, opts.profile, false);
+    }
+
+    /// Run one user turn, optionally after an assistant prefix, and optionally
+    /// without the human-readable prefill/decode banners. Used by the batch
+    /// evaluation mode, which captures the raw continuation in memory.
+    pub fn runOnceTo(
+        self: *Chat,
+        prompt: []const u8,
+        prefix: []const u8,
+        stdout: *std.Io.Writer,
+        profile: bool,
+        quiet: bool,
+    ) !RunResult {
+        const prompt_tokens = try self.session.tokenizePromptWithPrefix(self.allocator, prompt, prefix);
         defer self.allocator.free(prompt_tokens);
 
-        var stdout = std.Io.File.stdout().writerStreaming(self.io, &.{});
         var profiler: ?zml.Platform.Profiler = null;
         defer if (profiler) |*p| p.deinit();
 
-        if (opts.profile) {
+        if (profile) {
             var session_id_buf: [64]u8 = undefined;
             const session_id = try std.fmt.bufPrint(
                 &session_id_buf,
@@ -87,11 +115,38 @@ pub const Chat = struct {
             try profiler.?.start();
         }
 
-        try self.runPrefill(prompt_tokens, &stdout.interface);
-        try self.runDecodeTurn(&stdout.interface);
-        _ = if (profiler) |*p| try p.stop() else null;
+        if (!quiet) {
+            try stdout.writeAll("\x1b[2mprefill...\x1b[0m");
+            try stdout.flush();
+        }
+        try self.tokens.appendSlice(self.allocator, prompt_tokens);
+        try self.session.runPrefill(self.tokens.items);
+        if (!quiet) {
+            try stdout.writeAll("\r          \r");
+            try stdout.flush();
+        }
 
-        try stdout.interface.flush();
+        const decode_start: std.Io.Timestamp = .now(self.io, .awake);
+        const before = self.tokens.items.len;
+        if (self.recompute) {
+            try self.runRecompute(stdout);
+        } else {
+            try self.session.runDecode(&self.tokens, stdout, self.step_limit);
+        }
+        const decode_duration = decode_start.untilNow(self.io, .awake);
+        const generated = self.tokens.items.len - before;
+
+        if (!quiet) {
+            try stdout.writeAll("\n\n");
+            try stdout.print("\x1b[36mdecode\x1b[0m \x1b[2m{f} · {:.1}tok/s\x1b[0m\n\n\n", .{
+                decode_duration,
+                tokensPerSecond(decode_duration, generated),
+            });
+        }
+
+        _ = if (profiler) |*p| try p.stop() else null;
+        try stdout.flush();
+        return .{ .generated_tokens = generated, .decode_ns = @intCast(decode_duration.nanoseconds) };
     }
 
     pub fn runInteractive(self: *Chat, initial_prompt: []const u8) !void {
@@ -133,10 +188,37 @@ pub const Chat = struct {
         try stdout.flush();
     }
 
+    fn runRecompute(self: *Chat, stdout: *std.Io.Writer) !void {
+        var decoder = try self.tokenizer.decoder();
+        defer decoder.deinit();
+        const out_tokens_buffer: []u8 = try self.allocator.alloc(u8, 1024);
+        defer self.allocator.free(out_tokens_buffer);
+        const start: std.Io.Timestamp = .now(self.io, .awake);
+        const before = self.tokens.items.len;
+        var steps: usize = 0;
+        while (true) {
+            if (self.step_limit) |limit| if (steps >= limit) break;
+            const token_id = self.session.nextToken();
+            if (token_id == self.session.eosToken()) break;
+            const token = try decoder.feedOne(token_id, out_tokens_buffer);
+            try stdout.writeAll(token);
+            try stdout.flush();
+            try self.tokens.append(self.allocator, token_id);
+            if (self.tokens.items.len >= self.session.maxTokens()) break;
+            try self.session.runPrefill(self.tokens.items);
+            steps += 1;
+        }
+        try stdout.print("\n\n\x1b[36mrecompute\x1b[0m \x1b[2m{f} · {d} tok\x1b[0m\n\n\n", .{
+            start.untilNow(self.io, .awake),
+            self.tokens.items.len - before,
+        });
+        try stdout.flush();
+    }
+
     fn runDecodeTurn(self: *Chat, stdout: *std.Io.Writer) !void {
         const decode_start: std.Io.Timestamp = .now(self.io, .awake);
         const decode_pos_before = self.tokens.items.len;
-        try self.session.runDecode(&self.tokens, stdout);
+        try self.session.runDecode(&self.tokens, stdout, self.step_limit);
         const decode_duration = decode_start.untilNow(self.io, .awake);
         const decode_tokens: u64 = self.tokens.items.len - decode_pos_before;
 

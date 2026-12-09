@@ -29,6 +29,21 @@ const Args = struct {
     /// Write the last-token residual of every decoder layer for this prompt
     /// (a ZMLH capture for `glp derive`).
     dump_hidden: ?[]const u8 = null,
+    /// Assistant prefix appended before generation (response-contrast capture).
+    prefill: []const u8 = "",
+    recompute_decode: bool = false,
+    /// Debug: stop after this many generated tokens.
+    decode_steps: ?usize = null,
+    /// Number of CPU PJRT devices. The default of 4 shards the model and adds
+    /// cross-device collectives per layer; a single device is much faster for
+    /// one-model serving on a workstation.
+    cpu_devices: u32 = 1,
+    /// Force a PJRT target instead of auto-selecting the first available one.
+    platform: ?[]const u8 = null,
+    /// Run every line of this file as an independent prompt in one process.
+    prompts_file: ?[]const u8 = null,
+    /// Write batch results as JSONL instead of stdout.
+    output_jsonl: ?[]const u8 = null,
 
     pub const help =
         \\ Use llm --model=<path> [options]
@@ -45,6 +60,13 @@ const Args = struct {
         \\   --glp=<path>        GLP vector (GGUF) to project into the residual stream after steered layers
         \\   --glp-alpha=<float> Override the vector's glp.alpha_default
         \\   --dump-hidden=<path> Capture per-layer last-token residuals (ZMLH) for this prompt
+        \\   --prefill=<text>    Assistant prefix placed before generation (capture/style)
+        \\   --decode-steps=<n>
+        \\   --recompute-decode  Debug: recompute prefill each step (bypasses KV cache)
+        \\   --cpu-devices=<n>   CPU PJRT device count (default 1; 4 shards the model)
+        \\   --platform=<text>   PJRT target (cpu, cuda, rocm, metal, tpu, ...); default auto
+        \\   --prompts-file=<path> Run every line as an independent prompt in one process
+        \\   --output-jsonl=<path> Batch results as JSONL (default: stdout)
         \\
     ;
 };
@@ -93,7 +115,10 @@ pub fn main(init: std.process.Init) !void {
     //
     // Platform and Backend Selection
     //
-    const platform: *zml.Platform = try .auto(allocator, io, .{});
+    const platform: *zml.Platform = if (args.platform) |name|
+        try .init(allocator, io, std.meta.stringToEnum(zml.Target, name) orelse return error.UnknownPlatform, .{ .cpu = .{ .device_count = args.cpu_devices } })
+    else
+        try .auto(allocator, io, .{ .cpu = .{ .device_count = args.cpu_devices } });
     defer platform.deinit(allocator, io);
 
     log.info("\n{f}", .{platform.fmtVerbose()});
@@ -180,6 +205,24 @@ pub fn main(init: std.process.Init) !void {
 
     progress.end();
 
+    if (args.prompts_file) |prompts_path| {
+        if (args.dump_hidden != null) return error.BatchCaptureUnsupported;
+        try runBatch(
+            allocator,
+            io,
+            platform,
+            tokenizer,
+            compiled_model,
+            &model_buffers,
+            prompts_path,
+            args.output_jsonl,
+            args.prefill,
+            args.recompute_decode,
+            args.decode_steps,
+        );
+        return;
+    }
+
     //
     // We're ready to go! Let's start a chat...
     //
@@ -206,13 +249,15 @@ pub fn main(init: std.process.Init) !void {
         &model_buffers,
     );
     defer llm_chat.deinit();
+    llm_chat.recompute = args.recompute_decode;
+    llm_chat.step_limit = args.decode_steps;
 
     if (interactive) {
         try llm_chat.runInteractive(prompt);
     } else {
-        try llm_chat.runOnce(prompt, .{
-            .profile = args.profile,
-        });
+        var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+        _ = try llm_chat.runOnceTo(prompt, args.prefill, &stdout.interface, args.profile, false);
+        try stdout.interface.flush();
     }
 
     if (args.dump_hidden) |path| {
@@ -220,6 +265,120 @@ pub fn main(init: std.process.Init) !void {
         if (capture_.disabled or !capture_.complete) return error.CaptureFailed;
         try capture_.write(io, path);
         log.info("wrote activation capture {s}", .{path});
+    }
+}
+
+fn readPrompts(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![][]const u8 {
+    const bytes = try readFile(allocator, io, path);
+    defer allocator.free(bytes);
+    var prompts: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (prompts.items) |line| allocator.free(line);
+        prompts.deinit(allocator);
+    }
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        try prompts.append(allocator, try allocator.dupe(u8, line));
+    }
+    return prompts.toOwnedSlice(allocator);
+}
+
+fn freePrompts(allocator: std.mem.Allocator, prompts: [][]const u8) void {
+    for (prompts) |line| allocator.free(line);
+    allocator.free(prompts);
+}
+
+fn stripAnsiAlloc(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < input.len) {
+        if (input[i] == 0x1b and i + 1 < input.len and input[i + 1] == '[') {
+            var j = i + 2;
+            while (j < input.len and input[j] != 'm') j += 1;
+            i = if (j < input.len) j + 1 else input.len;
+            continue;
+        }
+        try out.append(allocator, input[i]);
+        i += 1;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn writeJsonString(writer: *std.Io.Writer, value: []const u8) !void {
+    try writer.writeAll("\"");
+    for (value) |byte| switch (byte) {
+        '"' => try writer.writeAll("\\\""),
+        '\\' => try writer.writeAll("\\\\"),
+        '\n' => try writer.writeAll("\\n"),
+        '\r' => try writer.writeAll("\\r"),
+        '\t' => try writer.writeAll("\\t"),
+        0...8, 11, 12, 14...31 => try writer.print("\\u{x:0>4}", .{byte}),
+        else => try writer.writeByte(byte),
+    };
+    try writer.writeAll("\"");
+}
+
+fn runBatch(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    platform: *const zml.Platform,
+    tokenizer: zml.tokenizer.Tokenizer,
+    compiled_model: *models.CompiledModel,
+    model_buffers: *models.Buffers,
+    prompts_path: []const u8,
+    output_path: ?[]const u8,
+    prefill: []const u8,
+    recompute: bool,
+    step_limit: ?usize,
+) !void {
+    const prompts = try readPrompts(allocator, io, prompts_path);
+    defer freePrompts(allocator, prompts);
+
+    var jsonl: std.Io.Writer.Allocating = .init(allocator);
+    defer jsonl.deinit();
+
+    const started: std.Io.Timestamp = .now(io, .awake);
+    for (prompts, 0..) |prompt, i| {
+        var llm_chat = try chat.Chat.init(allocator, io, platform, tokenizer, compiled_model, model_buffers);
+        defer llm_chat.deinit();
+        llm_chat.recompute = recompute;
+        llm_chat.step_limit = step_limit;
+
+        var generated: std.Io.Writer.Allocating = .init(allocator);
+        defer generated.deinit();
+
+        const result = try llm_chat.runOnceTo(prompt, prefill, &generated.writer, false, true);
+        const text = try stripAnsiAlloc(allocator, generated.written());
+        defer allocator.free(text);
+
+        try jsonl.writer.writeAll("{\"prompt\":");
+        try writeJsonString(&jsonl.writer, prompt);
+        try jsonl.writer.writeAll(",\"prefill\":");
+        try writeJsonString(&jsonl.writer, prefill);
+        try jsonl.writer.writeAll(",\"output\":");
+        try writeJsonString(&jsonl.writer, text);
+        try jsonl.writer.print(",\"generated_tokens\":{d},\"decode_ms\":{d:.1}}}\n", .{
+            result.generated_tokens,
+            @as(f64, @floatFromInt(result.decode_ns)) / 1e6,
+        });
+        log.info("batch {d}/{d}: {d} tokens", .{ i + 1, prompts.len, result.generated_tokens });
+    }
+
+    log.info("batch finished in {f}", .{started.untilNow(io, .awake)});
+    if (output_path) |path| {
+        var file = try std.Io.Dir.cwd().createFile(io, path, .{});
+        defer file.close(io);
+        var buffer: [4096]u8 = undefined;
+        var writer = file.writer(io, &buffer);
+        try writer.interface.writeAll(jsonl.written());
+        try writer.interface.flush();
+    } else {
+        var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+        try stdout.interface.writeAll(jsonl.written());
+        try stdout.interface.flush();
     }
 }
 

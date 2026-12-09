@@ -198,15 +198,37 @@ pub const Session = struct {
         };
     }
 
-    pub fn runDecode(self: *Session, all_tokens: *std.ArrayList(u32), writer: *std.Io.Writer) !void {
+    pub fn runDecode(self: *Session, all_tokens: *std.ArrayList(u32), writer: *std.Io.Writer, step_limit: ?usize) !void {
         try switch (self.inner) {
-            inline else => |*s| s.runDecode(all_tokens, writer),
+            inline else => |*s| s.runDecode(all_tokens, writer, step_limit),
         };
     }
 
     pub fn tokenizePrompt(self: *const Session, allocator: std.mem.Allocator, prompt: []const u8) ![]const u32 {
         return switch (self.inner) {
             inline else => |*s| s.tokenizePrompt(allocator, prompt),
+        };
+    }
+
+    pub fn nextToken(self: *const Session) u32 {
+        return switch (self.inner) {
+            .lfm2, .lfm3 => |*s| s.nextToken(),
+            else => unreachable,
+        };
+    }
+
+    pub fn eosToken(self: *const Session) u32 {
+        return switch (self.inner) {
+            .lfm2, .lfm3 => |*s| s.eosToken(),
+            else => unreachable,
+        };
+    }
+
+    pub fn tokenizePromptWithPrefix(self: *const Session, allocator: std.mem.Allocator, prompt: []const u8, prefix: []const u8) ![]const u32 {
+        return switch (self.inner) {
+            .lfm2 => |*s| s.tokenizePromptWithPrefix(allocator, prompt, prefix),
+            .lfm3 => |*s| s.tokenizePromptWithPrefix(allocator, prompt, prefix),
+            else => error.PrefixUnsupported,
         };
     }
 

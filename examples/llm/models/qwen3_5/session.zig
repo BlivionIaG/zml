@@ -134,7 +134,7 @@ pub const Session = struct {
         try next_token_buffer.toSlice(self.io, self.generated_token_slice);
     }
 
-    pub fn runDecode(self: *Session, all_tokens: *std.ArrayList(u32), stdout: *std.Io.Writer) !void {
+    pub fn runDecode(self: *Session, all_tokens: *std.ArrayList(u32), stdout: *std.Io.Writer, _: ?usize) !void {
         var decoder = try self.tokenizer.decoder();
         defer decoder.deinit();
 

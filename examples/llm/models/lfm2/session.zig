@@ -102,6 +102,17 @@ pub const Session = struct {
     }
 
     pub fn tokenizePrompt(self: *const Session, allocator: std.mem.Allocator, prompt: []const u8) ![]const u32 {
+        return self.tokenizePromptWithPrefix(allocator, prompt, "");
+    }
+
+    /// ChatML tokenization of one user turn, optionally followed by an
+    /// assistant prefix (used to capture or continue a chosen response style).
+    pub fn tokenizePromptWithPrefix(
+        self: *const Session,
+        allocator: std.mem.Allocator,
+        prompt: []const u8,
+        prefix: []const u8,
+    ) ![]const u32 {
         var encoder = try self.tokenizer.encoder();
         defer encoder.deinit();
 
@@ -124,6 +135,11 @@ pub const Session = struct {
         const assistant_tokens = try encoder.encodeAlloc(allocator, "assistant\n");
         defer allocator.free(assistant_tokens);
         try tokens.appendSlice(allocator, assistant_tokens);
+        if (prefix.len != 0) {
+            const prefix_tokens = try encoder.encodeAlloc(allocator, prefix);
+            defer allocator.free(prefix_tokens);
+            try tokens.appendSlice(allocator, prefix_tokens);
+        }
         return tokens.toOwnedSlice(allocator);
     }
 
@@ -155,7 +171,18 @@ pub const Session = struct {
         return tokens.toOwnedSlice(allocator);
     }
 
+    /// Last sampled token (the value `runPrefill`/`runDecode` wrote into the
+    /// generated-token slice). Debug helper for recompute decoding.
+    pub fn nextToken(self: *const Session) u32 {
+        return self.generated_token_slice.items(u32)[0];
+    }
+
+    pub fn eosToken(self: *const Session) u32 {
+        return self.config.eos_token_id;
+    }
+
     pub fn runPrefill(self: *Session, all_tokens: []const u32) !void {
+        const prefill_start: std.Io.Timestamp = .now(self.io, .awake);
         const tokens_slice: zml.Slice = try .alloc(self.allocator, .init(.{ .batch = 1, .seq = self.seqlen }, .u32));
         defer tokens_slice.free(self.allocator);
         const tokens = tokens_slice.items(u32);
@@ -188,6 +215,7 @@ pub const Session = struct {
         var kv_cache_index_buffer: zml.Buffer = try .scalar(self.io, self.platform, 0, .u32);
         defer kv_cache_index_buffer.deinit();
 
+        if (self.capture) |capture_| capture_.complete = false;
         var next_token_buf: zml.Buffer = undefined;
         inference.run(self.allocator, &self.prefill, .{
             .io = self.io,
@@ -205,9 +233,12 @@ pub const Session = struct {
 
         defer next_token_buf.deinit();
         try next_token_buf.toSlice(self.io, self.generated_token_slice);
+        const took = prefill_start.untilNow(self.io, .awake);
+        const seconds = @as(f64, @floatFromInt(took.nanoseconds)) / std.time.ns_per_s;
+        std.log.info("prefill {d} tokens in {d:.2}s ({d:.1} tok/s)", .{ all_tokens.len, seconds, @as(f64, @floatFromInt(all_tokens.len)) / seconds });
     }
 
-    pub fn runDecode(self: *Session, all_tokens: *std.ArrayList(u32), stdout: *std.Io.Writer) !void {
+    pub fn runDecode(self: *Session, all_tokens: *std.ArrayList(u32), stdout: *std.Io.Writer, step_limit: ?usize) !void {
         var decoder = try self.tokenizer.decoder();
         defer decoder.deinit();
 
@@ -225,7 +256,14 @@ pub const Session = struct {
         var attention_metadata_buffers = try params.attention_metadata.initBuffer(self.io, self.platform);
         defer zml.attention.Metadata.deinitBuffer(&attention_metadata_buffers);
 
+        var conv_cache_index_buffer: zml.Buffer = try .scalar(self.io, self.platform, 0, .u32);
+        defer conv_cache_index_buffer.deinit();
+        var kv_cache_index_buffer: zml.Buffer = try .scalar(self.io, self.platform, 0, .u32);
+        defer kv_cache_index_buffer.deinit();
+
+        var steps: usize = 0;
         generation: while (true) {
+            if (step_limit) |limit| if (steps >= limit) break :generation;
             const token_id = self.generated_token_slice.items(u32)[0];
 
             if (token_id == self.config.eos_token_id) break :generation;
@@ -243,15 +281,11 @@ pub const Session = struct {
             try all_tokens.append(self.allocator, token_id);
             if (all_tokens.items.len >= self.seqlen) break :generation;
 
-            const token_pos_slice: zml.Slice = .init(zml.Shape.init(.{ .batch = 1 }, .u32), std.mem.sliceAsBytes(&[_]u32{@intCast(all_tokens.items.len)}));
+            const token_pos_slice: zml.Slice = .init(zml.Shape.init(.{ .batch = 1 }, .u32), std.mem.sliceAsBytes(&[_]u32{@intCast(all_tokens.items.len - 1)}));
             var token_pos_buffer: zml.Buffer = try .fromSlice(self.io, self.platform, token_pos_slice);
             defer token_pos_buffer.deinit();
 
-            var conv_cache_index_buffer: zml.Buffer = try .scalar(self.io, self.platform, 0, .u32);
-            defer conv_cache_index_buffer.deinit();
-            var kv_cache_index_buffer: zml.Buffer = try .scalar(self.io, self.platform, 0, .u32);
-            defer kv_cache_index_buffer.deinit();
-
+            if (self.capture) |capture_| capture_.complete = false;
             inference.run(self.allocator, &self.decode, .{
                 .io = self.io,
                 .tokens_buf = &current_token_buffer,
@@ -261,12 +295,13 @@ pub const Session = struct {
                 .rng_buf = &self.rng_buf,
                 .cache_buffers = &self.cache_buffers,
                 .attention_metadata_buffers = attention_metadata_buffers,
-            }, &conv_cache_index_buffer, &kv_cache_index_buffer, if (self.decode_glp) |*glp| glp else null, null);
+            }, &conv_cache_index_buffer, &kv_cache_index_buffer, if (self.decode_glp) |*glp| glp else null, self.capture);
             if (self.capture) |capture_| {
                 if (!capture_.disabled) capture_.complete = true;
             }
 
             try current_token_buffer.toSlice(self.io, self.generated_token_slice);
+            steps += 1;
         }
 
         try stdout.writeAll(try decoder.finalize(out_tokens_buffer));
