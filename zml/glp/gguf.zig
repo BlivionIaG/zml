@@ -324,10 +324,6 @@ pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) (Error || error{Ou
     };
 }
 
-// ---------------------------------------------------------------------------
-// Writer
-// ---------------------------------------------------------------------------
-
 pub const WriteTensor = struct {
     name: []const u8,
     shape: []const u64,
@@ -417,10 +413,6 @@ pub fn write(
 
     return out.toOwnedSlice(allocator);
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 fn expectF32Equal(expected: []const f32, actual: []const f32) !void {
     try std.testing.expectEqual(expected.len, actual.len);

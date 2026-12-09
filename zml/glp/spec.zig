@@ -365,10 +365,6 @@ fn contentHashMatches(file: gguf.File, expected: []const u8) bool {
     return std.ascii.eqlIgnoreCase(&hex, expected);
 }
 
-// ---------------------------------------------------------------------------
-// Writer
-// ---------------------------------------------------------------------------
-
 pub const BaseModel = struct {
     name: ?[]const u8 = null,
     organization: ?[]const u8 = null,
@@ -458,10 +454,6 @@ pub fn write(allocator: std.mem.Allocator, opts: WriteOptions) ![]u8 {
 
     return gguf.write(allocator, kvs.items, tensors.items, gguf.default_alignment);
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 const testing = std.testing;
 

@@ -20,7 +20,6 @@ comptime {
 const log = std.log.scoped(.glp);
 
 const Cli = union(enum) {
-    /// Print the metadata and layer list of a GLP file.
     inspect: struct {
         positional: struct {
             vector: []const u8,
