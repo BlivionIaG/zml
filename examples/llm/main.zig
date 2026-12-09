@@ -31,8 +31,9 @@ const Args = struct {
     dump_hidden: ?[]const u8 = null,
     /// Assistant prefix appended before generation (response-contrast capture).
     prefill: []const u8 = "",
+    /// Recompute prefill each decode step (bypasses KV/conv decode cache).
     recompute_decode: bool = false,
-    /// Debug: stop after this many generated tokens.
+    /// Stop after this many generated tokens.
     decode_steps: ?usize = null,
     /// Number of CPU PJRT devices. The default of 4 shards the model and adds
     /// cross-device collectives per layer; a single device is much faster for
@@ -61,8 +62,8 @@ const Args = struct {
         \\   --glp-alpha=<float> Override the vector's glp.alpha_default
         \\   --dump-hidden=<path> Capture per-layer last-token residuals (ZMLH) for this prompt
         \\   --prefill=<text>    Assistant prefix placed before generation (capture/style)
-        \\   --decode-steps=<n>
-        \\   --recompute-decode  Debug: recompute prefill each step (bypasses KV cache)
+        \\   --decode-steps=<n>  Stop after this many generated tokens
+        \\   --recompute-decode  Recompute prefill each step (bypasses KV/conv decode cache)
         \\   --cpu-devices=<n>   CPU PJRT device count (default 1; 4 shards the model)
         \\   --platform=<text>   PJRT target (cpu, cuda, rocm, metal, tpu, ...); default auto
         \\   --prompts-file=<path> Run every line as an independent prompt in one process
@@ -165,7 +166,10 @@ pub fn main(init: std.process.Init) !void {
         defer allocator.free(bytes);
         glp_vector = try zml.glp.spec.parse(allocator, bytes, limits);
         const vector = &glp_vector.?;
-        if (args.glp_alpha) |alpha| vector.alpha_default = alpha;
+        if (args.glp_alpha) |alpha| {
+            if (!std.math.isFinite(alpha)) return error.InvalidGlpAlpha;
+            vector.alpha_default = alpha;
+        }
         if (vector.diagnostics.transferred) {
             log.warn("GLP vector was derived at {s} but applies at residual_stream_post_layer; it edits a stream distribution it was not measured on", .{vector.derived_at orelse "?"});
         }

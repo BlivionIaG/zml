@@ -168,7 +168,7 @@ pub const Session = struct {
         self.last_generated_token = try next_token_buffer.getValue(u32, self.io);
     }
 
-    pub fn runDecode(self: *Session, all_tokens: *std.ArrayList(u32), stdout: *std.Io.Writer, _: ?usize) !void {
+    pub fn runDecode(self: *Session, all_tokens: *std.ArrayList(u32), stdout: *std.Io.Writer) !void {
         var decoder: zml.tokenizer.Tokenizer.Decoder = try self.tokenizer.decoder();
         defer decoder.deinit();
 

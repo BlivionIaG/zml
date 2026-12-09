@@ -30,10 +30,10 @@ pub const Chat = struct {
     session: models.Session,
     tokens: std.ArrayList(u32),
 
-    /// Debug: recompute the full prefill every step instead of running the
-    /// incremental decode graph. Isolates cache bugs from model math.
+    /// Recompute the full prefill every step instead of running the
+    /// incremental decode graph.
     recompute: bool = false,
-    /// Debug: stop after this many generated tokens (step-1 activation diffs).
+    /// Stop after this many generated tokens.
     step_limit: ?usize = null,
 
     pub fn init(
@@ -70,20 +70,10 @@ pub const Chat = struct {
         self.session.deinit();
     }
 
-    pub const RunOnceOptions = struct {
-        profile: bool = false,
-    };
-
     pub const RunResult = struct {
         generated_tokens: usize,
         decode_ns: i128,
     };
-
-    pub fn runOnce(self: *Chat, prompt: []const u8, opts: RunOnceOptions) !void {
-        var stdout = std.Io.File.stdout().writerStreaming(self.io, &.{});
-        defer stdout.interface.flush() catch {};
-        _ = try self.runOnceTo(prompt, "", &stdout.interface, opts.profile, false);
-    }
 
     /// Run one user turn, optionally after an assistant prefix, and optionally
     /// without the human-readable prefill/decode banners. Used by the batch
@@ -115,16 +105,7 @@ pub const Chat = struct {
             try profiler.?.start();
         }
 
-        if (!quiet) {
-            try stdout.writeAll("\x1b[2mprefill...\x1b[0m");
-            try stdout.flush();
-        }
-        try self.tokens.appendSlice(self.allocator, prompt_tokens);
-        try self.session.runPrefill(self.tokens.items);
-        if (!quiet) {
-            try stdout.writeAll("\r          \r");
-            try stdout.flush();
-        }
+        try self.runPrefill(prompt_tokens, stdout, quiet);
 
         const decode_start: std.Io.Timestamp = .now(self.io, .awake);
         const before = self.tokens.items.len;
@@ -156,7 +137,7 @@ pub const Chat = struct {
         var stdout = std.Io.File.stdout().writerStreaming(self.io, &.{});
 
         while (self.tokens.items.len <= self.session.maxTokens()) {
-            try self.runPrefill(turn_tokens, &stdout.interface);
+            try self.runPrefill(turn_tokens, &stdout.interface, false);
             try self.runDecodeTurn(&stdout.interface);
 
             turn_tokens = if (self.tokens.items.len >= self.session.maxTokens()) b: {
@@ -174,18 +155,22 @@ pub const Chat = struct {
         }
     }
 
-    fn runPrefill(self: *Chat, prompt_tokens: []const u32, stdout: *std.Io.Writer) !void {
+    fn runPrefill(self: *Chat, prompt_tokens: []const u32, stdout: *std.Io.Writer, quiet: bool) !void {
         if (prompt_tokens.len + self.tokens.items.len > self.session.maxTokens()) {
             return error.PromptTooLong;
         }
-        try stdout.writeAll("\x1b[2mprefill...\x1b[0m");
-        try stdout.flush();
+        if (!quiet) {
+            try stdout.writeAll("\x1b[2mprefill...\x1b[0m");
+            try stdout.flush();
+        }
 
         try self.tokens.appendSlice(self.allocator, prompt_tokens);
         try self.session.runPrefill(self.tokens.items);
 
-        try stdout.writeAll("\r          \r");
-        try stdout.flush();
+        if (!quiet) {
+            try stdout.writeAll("\r          \r");
+            try stdout.flush();
+        }
     }
 
     fn runRecompute(self: *Chat, stdout: *std.Io.Writer) !void {
@@ -193,8 +178,6 @@ pub const Chat = struct {
         defer decoder.deinit();
         const out_tokens_buffer: []u8 = try self.allocator.alloc(u8, 1024);
         defer self.allocator.free(out_tokens_buffer);
-        const start: std.Io.Timestamp = .now(self.io, .awake);
-        const before = self.tokens.items.len;
         var steps: usize = 0;
         while (true) {
             if (self.step_limit) |limit| if (steps >= limit) break;
@@ -208,10 +191,7 @@ pub const Chat = struct {
             try self.session.runPrefill(self.tokens.items);
             steps += 1;
         }
-        try stdout.print("\n\n\x1b[36mrecompute\x1b[0m \x1b[2m{f} · {d} tok\x1b[0m\n\n\n", .{
-            start.untilNow(self.io, .awake),
-            self.tokens.items.len - before,
-        });
+        try stdout.writeAll(try decoder.finalize(out_tokens_buffer));
         try stdout.flush();
     }
 

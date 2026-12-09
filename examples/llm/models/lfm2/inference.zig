@@ -84,7 +84,6 @@ pub const CompiledModel = struct {
         loaded_model: *const model.LoadedModel,
         mdl: model.Model,
         opts: CompilationParameters,
-        steering: ?*const zml.glp.Vector,
         capture: ?*zml.glp.capture.Capture,
         progress: *std.Progress.Node,
     ) !CompiledModel {
@@ -96,7 +95,7 @@ pub const CompiledModel = struct {
             .prefill = prefill,
             .decode = decode,
             .params = opts,
-            .steering = steering,
+            .steering = opts.steering,
             .capture = capture,
         };
     }
@@ -190,8 +189,10 @@ pub fn run(
     }, .{});
     defer hidden_buffer.deinit();
 
-    const capture_row: ?usize = if (capture) |_| b: {
+    const capture_row: ?usize = if (capture) |capture_| b: {
+        if (capture_.complete or capture_.disabled) break :b null;
         const active = args.active_length_buf.getValue(u32, args.io) catch break :b null;
+        if (active == 0) break :b null;
         break :b @intCast(active - 1);
     } else null;
 
@@ -221,11 +222,10 @@ pub fn run(
             },
         }, .{});
         if (glp) |steering| steering.projectLayer(args.io, layer_index, &hidden_buffer);
-        if (capture) |capture_| {
-            if (!capture_.complete and capture_row != null) {
-                zml.glp.captureLayer(capture_, allocator, args.io, layer_index, hidden_buffer, capture_row.?);
-            }
-        }
+        if (capture_row) |row| capture.?.recordLayer(allocator, args.io, layer_index, hidden_buffer, row);
+    }
+    if (capture_row != null) {
+        if (!capture.?.disabled) capture.?.complete = true;
     }
 
     runner.sample.run(args.io, .{

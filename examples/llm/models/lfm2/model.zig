@@ -207,7 +207,7 @@ pub const LoadedModel = struct {
     ) !inference.CompiledModel {
         const config = self.parsed_config.value();
         const params = inference.CompilationParameters.init(self.inner, config, @intCast(seqlen), backend, meshes, steering);
-        return inference.CompiledModel.init(allocator, io, @constCast(platform), self, self.inner, params, steering, capture, progress);
+        return inference.CompiledModel.init(allocator, io, @constCast(platform), self, self.inner, params, capture, progress);
     }
 
     pub fn glpLimits(self: *const LoadedModel) zml.glp.Limits {

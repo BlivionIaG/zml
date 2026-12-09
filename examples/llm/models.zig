@@ -57,8 +57,7 @@ pub const LoadedModel = union(ModelType) {
     /// runtime has no residual hook wired yet.
     pub fn glpLimits(self: *const LoadedModel) ?zml.glp.Limits {
         return switch (self.*) {
-            .lfm2 => |*m| m.glpLimits(),
-            .lfm3 => |*m| m.glpLimits(),
+            .lfm2, .lfm3 => |*m| m.glpLimits(),
             else => null,
         };
     }
@@ -105,19 +104,18 @@ pub const LoadedModel = union(ModelType) {
         progress: *std.Progress.Node,
     ) !CompiledModel {
         const inner: CompiledModel.Inner = switch (self.*) {
-            .lfm2 => |*m| @unionInit(CompiledModel.Inner, "lfm2", try m.compile(allocator, io, platform, backend, meshes, seqlen, steering, capture, progress)),
-            .lfm3 => |*m| @unionInit(CompiledModel.Inner, "lfm3", try m.compile(allocator, io, platform, backend, meshes, seqlen, steering, capture, progress)),
-            .llama => |*m| b: {
+            inline .lfm2, .lfm3 => |*m, t| @unionInit(
+                CompiledModel.Inner,
+                @tagName(t),
+                try m.compile(allocator, io, platform, backend, meshes, seqlen, steering, capture, progress),
+            ),
+            inline else => |*m, t| b: {
                 if (steering != null or capture != null) return error.GlpSteeringUnsupportedModel;
-                break :b @unionInit(CompiledModel.Inner, "llama", try m.compile(allocator, io, platform, backend, meshes, seqlen, progress));
-            },
-            .qwen3_5 => |*m| b: {
-                if (steering != null or capture != null) return error.GlpSteeringUnsupportedModel;
-                break :b @unionInit(CompiledModel.Inner, "qwen3_5", try m.compile(allocator, io, platform, backend, meshes, seqlen, progress));
-            },
-            .qwen3_5_moe => |*m| b: {
-                if (steering != null or capture != null) return error.GlpSteeringUnsupportedModel;
-                break :b @unionInit(CompiledModel.Inner, "qwen3_5_moe", try m.compile(allocator, io, platform, backend, meshes, seqlen, progress));
+                break :b @unionInit(
+                    CompiledModel.Inner,
+                    @tagName(t),
+                    try m.compile(allocator, io, platform, backend, meshes, seqlen, progress),
+                );
             },
         };
         return .{
@@ -200,7 +198,11 @@ pub const Session = struct {
 
     pub fn runDecode(self: *Session, all_tokens: *std.ArrayList(u32), writer: *std.Io.Writer, step_limit: ?usize) !void {
         try switch (self.inner) {
-            inline else => |*s| s.runDecode(all_tokens, writer, step_limit),
+            .lfm2, .lfm3 => |*s| s.runDecode(all_tokens, writer, step_limit),
+            inline else => |*s| {
+                if (step_limit != null) return error.DecodeStepsUnsupported;
+                try s.runDecode(all_tokens, writer);
+            },
         };
     }
 
@@ -225,9 +227,9 @@ pub const Session = struct {
     }
 
     pub fn tokenizePromptWithPrefix(self: *const Session, allocator: std.mem.Allocator, prompt: []const u8, prefix: []const u8) ![]const u32 {
+        if (prefix.len == 0) return self.tokenizePrompt(allocator, prompt);
         return switch (self.inner) {
-            .lfm2 => |*s| s.tokenizePromptWithPrefix(allocator, prompt, prefix),
-            .lfm3 => |*s| s.tokenizePromptWithPrefix(allocator, prompt, prefix),
+            .lfm2, .lfm3 => |*s| s.tokenizePromptWithPrefix(allocator, prompt, prefix),
             else => error.PrefixUnsupported,
         };
     }
