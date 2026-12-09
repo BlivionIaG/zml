@@ -47,7 +47,6 @@ pub const Error = error{
     NonFiniteDirection,
     ZeroDirection,
     InconsistentWidth,
-    InconsistentRank,
     PartialSubspace,
     RankMismatch,
     NotOrthonormal,
@@ -85,8 +84,6 @@ pub const Layer = struct {
 
 pub const Vector = struct {
     arena: std.heap.ArenaAllocator,
-    bytes: []const u8,
-    file: gguf.File,
     layers: []const Layer,
     rank: u8,
     width: usize,
@@ -121,10 +118,6 @@ pub const Vector = struct {
         std.debug.assert(out.len == self.rank);
         const base = (override orelse self.alpha_default) * l.layer_scale;
         for (out, self.dir_scales) |*a, scale| a.* = base * scale;
-    }
-
-    pub fn direction(self: *const Vector, l: *const Layer, j: usize) []const f32 {
-        return l.directions[j * self.width ..][0..self.width];
     }
 };
 
@@ -162,7 +155,7 @@ fn directionName(name: []const u8) Error!DirectionRef {
     layer_id = std.fmt.parseInt(u32, layer_str, 10) catch return error.BadDirectionName;
     if (parts.next()) |j_str| {
         j = std.fmt.parseInt(u32, j_str, 10) catch return error.BadDirectionName;
-        if (parts.next() != null) return error.BadDirectionName;
+        if (j == 0 or parts.next() != null) return error.BadDirectionName;
     } else {
         j = 0;
     }
@@ -201,7 +194,10 @@ pub fn parse(parent_allocator: std.mem.Allocator, bytes: []const u8, limits: Lim
         diagnostics.transferred = !std.mem.eql(u8, site, hook_point);
     }
 
-    const rank_u64 = file.metadataUInt(rank_key) orelse 1;
+    const rank_u64 = if (file.find(rank_key) != null)
+        file.metadataUInt(rank_key) orelse return error.RankMismatch
+    else
+        1;
     const rank: u8 = std.math.cast(u8, rank_u64) orelse return error.RankMismatch;
     if (rank == 0) return error.RankMismatch;
     const has_scales = file.find(dir_scales_key) != null or file.find(layer_scales_key) != null;
@@ -261,7 +257,7 @@ pub fn parse(parent_allocator: std.mem.Allocator, bytes: []const u8, limits: Lim
         const layer_values = allocator.alloc(f32, count * refs.items[i].values.len) catch return error.OutOfMemory;
         for (0..count) |j| {
             const src = refs.items[i + j].values;
-            if (j == 0) width = src.len else if (src.len != width) return error.InconsistentWidth;
+            if (width == 0) width = src.len else if (src.len != width) return error.InconsistentWidth;
             @memcpy(layer_values[j * width ..][0..width], src);
         }
         layers[li] = .{ .index = layer_id, .directions = layer_values };
@@ -276,15 +272,17 @@ pub fn parse(parent_allocator: std.mem.Allocator, bytes: []const u8, limits: Lim
         verifyOrthonormal(layers, rank, width) catch |e| return e;
     }
 
-    const dir_scales = if (file.metadataString(dir_scales_key)) |text|
-        parseScaledList(allocator, text, rank) catch |e| return e
-    else blk: {
+    const dir_scales = if (file.find(dir_scales_key) != null) b: {
+        const text = file.metadataString(dir_scales_key) orelse return error.BadScales;
+        break :b try parseScaledList(allocator, text, rank);
+    } else b: {
         const ones = allocator.alloc(f32, rank) catch return error.OutOfMemory;
         @memset(ones, 1.0);
-        break :blk ones;
+        break :b ones;
     };
 
-    if (file.metadataString(layer_scales_key)) |text| {
+    if (file.find(layer_scales_key) != null) {
+        const text = file.metadataString(layer_scales_key) orelse return error.BadScales;
         var it = std.mem.splitScalar(u8, text, ',');
         while (it.next()) |part| {
             const trimmed = std.mem.trim(u8, part, " \t");
@@ -299,7 +297,8 @@ pub fn parse(parent_allocator: std.mem.Allocator, bytes: []const u8, limits: Lim
         }
     }
 
-    if (file.metadataString(layer_ids_key)) |text| {
+    if (file.find(layer_ids_key) != null) {
+        const text = file.metadataString(layer_ids_key) orelse return error.BadLayerIds;
         var declared = std.ArrayList(u32).empty;
         defer declared.deinit(allocator);
         var it = std.mem.splitScalar(u8, text, ',');
@@ -308,6 +307,7 @@ pub fn parse(parent_allocator: std.mem.Allocator, bytes: []const u8, limits: Lim
             if (trimmed.len == 0) continue;
             declared.append(allocator, std.fmt.parseInt(u32, trimmed, 10) catch return error.BadLayerIds) catch return error.OutOfMemory;
         }
+        std.mem.sort(u32, declared.items, {}, std.sort.asc(u32));
         if (declared.items.len != layers.len) return error.LayerIdsMismatch;
         for (declared.items, layers) |want, l| {
             if (want != l.index) return error.LayerIdsMismatch;
@@ -318,16 +318,15 @@ pub fn parse(parent_allocator: std.mem.Allocator, bytes: []const u8, limits: Lim
         diagnostics.content_hash_mismatch = !contentHashMatches(file, expected);
     }
 
-    const alpha_default: f32 = if (file.metadataFloat(alpha_default_key)) |a| blk: {
+    const alpha_default: f32 = if (file.find(alpha_default_key) != null) b: {
+        const a = file.metadataFloat(alpha_default_key) orelse return error.BadScales;
         const cast: f32 = @floatCast(a);
         if (!std.math.isFinite(cast)) return error.BadScales;
-        break :blk cast;
+        break :b cast;
     } else 1.0;
 
     return .{
         .arena = arena,
-        .bytes = owned,
-        .file = file,
         .layers = layers,
         .rank = rank,
         .width = width,
@@ -430,10 +429,10 @@ pub fn write(allocator: std.mem.Allocator, opts: WriteOptions) ![]u8 {
     hasher.final(&digest);
     const hex = std.fmt.bytesToHex(digest, .lower);
 
-    var kvs: std.ArrayList(gguf.WriteKV) = .empty;
+    var kvs: std.ArrayList(gguf.KV) = .empty;
     defer kvs.deinit(allocator);
     const push = struct {
-        fn f(list: *std.ArrayList(gguf.WriteKV), allocator_: std.mem.Allocator, key: []const u8, value: gguf.Value) !void {
+        fn f(list: *std.ArrayList(gguf.KV), allocator_: std.mem.Allocator, key: []const u8, value: gguf.Value) !void {
             try list.append(allocator_, .{ .key = key, .value = value });
         }
     }.f;
@@ -554,13 +553,18 @@ test "refuses a file without spec_version" {
 
 fn writeTestFile(
     allocator: std.mem.Allocator,
-    kvs: []const gguf.WriteKV,
+    kvs: []const gguf.KV,
     tensors: []const struct { name: []const u8, data: []const f32 },
 ) ![]u8 {
     var list: std.ArrayList(gguf.WriteTensor) = .empty;
     defer list.deinit(allocator);
-    for (tensors) |t| try list.append(allocator, .{ .name = t.name, .shape = &.{t.data.len}, .data = std.mem.sliceAsBytes(t.data) });
-    var all: std.ArrayList(gguf.WriteKV) = .empty;
+    const shapes = try allocator.alloc([1]usize, tensors.len);
+    defer allocator.free(shapes);
+    for (tensors, 0..) |t, i| {
+        shapes[i] = .{t.data.len};
+        try list.append(allocator, .{ .name = t.name, .shape = &shapes[i], .data = std.mem.sliceAsBytes(t.data) });
+    }
+    var all: std.ArrayList(gguf.KV) = .empty;
     defer all.deinit(allocator);
     var has_version = false;
     for (kvs) |kv| {
@@ -700,7 +704,7 @@ test "content hash mismatch is diagnostic only" {
 test "malformed direction name is rejected" {
     const allocator = testing.allocator;
     const d = [_]f32{1.0};
-    for ([_][]const u8{ "direction.", "direction.x", "direction.1.x", "direction.1.2.3" }) |name| {
+    for ([_][]const u8{ "direction.", "direction.x", "direction.1.0", "direction.1.x", "direction.1.2.3" }) |name| {
         const bytes = try writeTestFile(allocator, &.{
             .{ .key = mode_key, .value = .{ .string = "project" } },
             .{ .key = hook_point_key, .value = .{ .string = hook_point } },
@@ -708,4 +712,50 @@ test "malformed direction name is rejected" {
         defer allocator.free(bytes);
         try testing.expectError(Error.BadDirectionName, parse(allocator, bytes, .{}));
     }
+}
+
+test "rejects cross-layer width mismatch, wrong-typed metadata, and v1 scales" {
+    const allocator = testing.allocator;
+    const d2 = [_]f32{ 1.0, 0.0 };
+    const d3 = [_]f32{ 1.0, 0.0, 0.0 };
+
+    const bad_width = try writeTestFile(allocator, &.{
+        .{ .key = mode_key, .value = .{ .string = "project" } },
+        .{ .key = hook_point_key, .value = .{ .string = hook_point } },
+    }, &.{ .{ .name = "direction.1", .data = &d2 }, .{ .name = "direction.2", .data = &d3 } });
+    defer allocator.free(bad_width);
+    try testing.expectError(Error.InconsistentWidth, parse(allocator, bad_width, .{}));
+
+    const bad_rank_type = try writeTestFile(allocator, &.{
+        .{ .key = mode_key, .value = .{ .string = "project" } },
+        .{ .key = hook_point_key, .value = .{ .string = hook_point } },
+        .{ .key = rank_key, .value = .{ .string = "1" } },
+    }, &.{.{ .name = "direction.1", .data = &d2 }});
+    defer allocator.free(bad_rank_type);
+    try testing.expectError(Error.RankMismatch, parse(allocator, bad_rank_type, .{}));
+
+    const bad_scales_type = try writeTestFile(allocator, &.{
+        .{ .key = mode_key, .value = .{ .string = "project" } },
+        .{ .key = hook_point_key, .value = .{ .string = hook_point } },
+        .{ .key = spec_version_key, .value = .{ .u32 = 2 } },
+        .{ .key = dir_scales_key, .value = .{ .f32 = 1.0 } },
+    }, &.{.{ .name = "direction.1", .data = &d2 }});
+    defer allocator.free(bad_scales_type);
+    try testing.expectError(Error.BadScales, parse(allocator, bad_scales_type, .{}));
+
+    const bad_alpha_type = try writeTestFile(allocator, &.{
+        .{ .key = mode_key, .value = .{ .string = "project" } },
+        .{ .key = hook_point_key, .value = .{ .string = hook_point } },
+        .{ .key = alpha_default_key, .value = .{ .string = "1.0" } },
+    }, &.{.{ .name = "direction.1", .data = &d2 }});
+    defer allocator.free(bad_alpha_type);
+    try testing.expectError(Error.BadScales, parse(allocator, bad_alpha_type, .{}));
+
+    const v1_scales = try writeTestFile(allocator, &.{
+        .{ .key = mode_key, .value = .{ .string = "project" } },
+        .{ .key = hook_point_key, .value = .{ .string = hook_point } },
+        .{ .key = dir_scales_key, .value = .{ .string = "1.0" } },
+    }, &.{.{ .name = "direction.1", .data = &d2 }});
+    defer allocator.free(v1_scales);
+    try testing.expectError(Error.RankRequiresVersion2, parse(allocator, v1_scales, .{}));
 }

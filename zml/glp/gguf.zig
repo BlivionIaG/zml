@@ -84,16 +84,14 @@ pub const TensorInfo = struct {
     ggml_type: u32,
     offset: u64,
 
-    pub fn count(self: TensorInfo) u64 {
+    pub fn checkedCount(self: TensorInfo) Error!u64 {
         var n: u64 = 1;
-        for (self.dims[0..self.n_dims]) |d| n *= d;
+        for (self.dims[0..self.n_dims]) |d| n = std.math.mul(u64, n, d) catch return error.Overflow;
         return n;
     }
 };
 
 pub const File = struct {
-    bytes: []const u8,
-    alignment: u64,
     metadata: []const KV,
     tensors: []const TensorInfo,
     data: []const u8,
@@ -139,8 +137,6 @@ pub const File = struct {
         const kv = self.find(key) orelse return null;
         return switch (kv.value) {
             .boolean => |v| v,
-            .u8 => |v| v != 0,
-            .u32 => |v| v != 0,
             else => null,
         };
     }
@@ -154,10 +150,9 @@ pub const File = struct {
 
     /// Tensor payload as stored, still validated to be F32 and in bounds.
     pub fn tensorData(self: *const File, info: TensorInfo) []const u8 {
-        const data_start = self.bytes.len - self.data.len;
-        const start = data_start + @as(usize, @intCast(info.offset));
-        const len: usize = @intCast(info.count() * @sizeOf(f32));
-        return self.bytes[start .. start + len];
+        const start: usize = @intCast(info.offset);
+        const len: usize = @intCast((info.checkedCount() catch unreachable) * @sizeOf(f32));
+        return self.data[start .. start + len];
     }
 
     /// Copy the payload out as f32 values. Copies rather than aliasing so the
@@ -187,115 +182,114 @@ const Cursor = struct {
         return out;
     }
 
-    fn u32le(self: *Cursor) Error!u32 {
-        const raw = try self.take(4);
-        return std.mem.readInt(u32, raw[0..4], .little);
+    fn readInt(self: *Cursor, comptime T: type) Error!T {
+        const raw = try self.take(@sizeOf(T));
+        return std.mem.readInt(T, raw[0..@sizeOf(T)], .little);
     }
 
-    fn u64le(self: *Cursor) Error!u64 {
-        const raw = try self.take(8);
-        return std.mem.readInt(u64, raw[0..8], .little);
+    fn readType(self: *Cursor) Error!Type {
+        return @fromBackingInt(try self.readInt(u32));
     }
 
     fn string(self: *Cursor) Error![]const u8 {
-        const len = try self.u64le();
+        const len = try self.readInt(u64);
         if (len > std.math.maxInt(u32)) return error.OverlongString;
         return self.take(@intCast(len));
     }
 };
 
+fn skipArray(cur: *Cursor) Error!Type {
+    const elem_type = try cur.readType();
+    const count = try cur.readInt(u64);
+    if (elem_type != .string and elem_type != .array) {
+        const elem_size = try elem_type.size();
+        const byte_len = std.math.mul(u64, count, elem_size) catch return error.Overflow;
+        const len = std.math.cast(usize, byte_len) orelse return error.Truncated;
+        _ = try cur.take(len);
+        return elem_type;
+    }
+    var i: u64 = 0;
+    while (i < count) : (i += 1) try skipValue(cur, elem_type);
+    return elem_type;
+}
+
 fn skipValue(cur: *Cursor, value_type: Type) Error!void {
     switch (value_type) {
         .string => _ = try cur.string(),
-        .array => {
-            const elem_raw = try cur.take(4);
-            const elem_type: Type = @fromBackingInt(@intCast(std.mem.readInt(u32, elem_raw[0..4], .little)));
-            const count = try cur.u64le();
-            var i: u64 = 0;
-            while (i < count) : (i += 1) try skipValue(cur, elem_type);
-        },
+        .array => _ = try skipArray(cur),
         else => _ = try cur.take(try value_type.size()),
     }
 }
 
 fn readValue(cur: *Cursor, value_type: Type) Error!Value {
-    switch (value_type) {
-        .u8 => return .{ .u8 = (try cur.take(1))[0] },
-        .i8 => return .{ .i8 = @bitCast((try cur.take(1))[0]) },
-        .boolean => return .{ .boolean = (try cur.take(1))[0] != 0 },
-        .u16 => return .{ .u16 = std.mem.readInt(u16, (try cur.take(2))[0..2], .little) },
-        .i16 => return .{ .i16 = @bitCast(std.mem.readInt(u16, (try cur.take(2))[0..2], .little)) },
-        .u32 => return .{ .u32 = try cur.u32le() },
-        .i32 => return .{ .i32 = @bitCast(try cur.u32le()) },
-        .f32 => return .{ .f32 = @bitCast(try cur.u32le()) },
-        .u64 => return .{ .u64 = try cur.u64le() },
-        .i64 => return .{ .i64 = @bitCast(try cur.u64le()) },
-        .f64 => return .{ .f64 = @bitCast(try cur.u64le()) },
-        .string => return .{ .string = try cur.string() },
-        .array => {
+    return switch (value_type) {
+        .u8 => .{ .u8 = try cur.readInt(u8) },
+        .i8 => .{ .i8 = try cur.readInt(i8) },
+        .boolean => .{ .boolean = (try cur.readInt(u8)) != 0 },
+        .u16 => .{ .u16 = try cur.readInt(u16) },
+        .i16 => .{ .i16 = try cur.readInt(i16) },
+        .u32 => .{ .u32 = try cur.readInt(u32) },
+        .i32 => .{ .i32 = try cur.readInt(i32) },
+        .f32 => .{ .f32 = @bitCast(try cur.readInt(u32)) },
+        .u64 => .{ .u64 = try cur.readInt(u64) },
+        .i64 => .{ .i64 = try cur.readInt(i64) },
+        .f64 => .{ .f64 = @bitCast(try cur.readInt(u64)) },
+        .string => .{ .string = try cur.string() },
+        .array => b: {
             const start = cur.pos;
-            const elem_raw = try cur.take(4);
-            const elem_type: Type = @fromBackingInt(@intCast(std.mem.readInt(u32, elem_raw[0..4], .little)));
-            const count = try cur.u64le();
-            var i: u64 = 0;
-            while (i < count) : (i += 1) try skipValue(cur, elem_type);
-            // Raw element bytes, header excluded. Unused by GLP, kept for
-            // generic GGUF consumers that only need to walk the file.
-            return .{ .array = .{ .elem_type = elem_type, .raw = cur.bytes[start..cur.pos] } };
+            const elem_type = try skipArray(cur);
+            break :b .{ .array = .{ .elem_type = elem_type, .raw = cur.bytes[start..cur.pos] } };
         },
-        _ => return error.Truncated,
-    }
+        _ => error.Truncated,
+    };
 }
 
 /// Parse a GGUF v3 file. Metadata and tensor names/dims borrow from `bytes`.
 pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) (Error || error{OutOfMemory})!File {
     var cur: Cursor = .{ .bytes = bytes };
 
-    const magic_raw = try cur.take(4);
-    if (std.mem.readInt(u32, magic_raw[0..4], .little) != magic) return error.BadMagic;
+    if (try cur.readInt(u32) != magic) return error.BadMagic;
+    if (try cur.readInt(u32) != version) return error.UnsupportedVersion;
 
-    const ver = try cur.u32le();
-    if (ver != version) return error.UnsupportedVersion;
-
-    const n_tensors = try cur.u64le();
-    const n_kv = try cur.u64le();
+    const n_tensors = try cur.readInt(u64);
+    const n_kv = try cur.readInt(u64);
     if (n_tensors > std.math.maxInt(u32) or n_kv > std.math.maxInt(u32)) return error.Overflow;
+    // Minimum encoded byte size: 8-byte key len + 4-byte type per KV (12 bytes),
+    // 8-byte name len + 4-byte n_dims + 4-byte type + 8-byte offset per tensor (24 bytes).
+    if (n_kv > cur.remaining() / 12) return error.Truncated;
+    if (n_tensors > cur.remaining() / 24) return error.Truncated;
 
     const metadata = try allocator.alloc(KV, @intCast(n_kv));
     errdefer allocator.free(metadata);
-    var i: usize = 0;
-    while (i < metadata.len) : (i += 1) {
+    for (metadata) |*kv| {
         const key = try cur.string();
-        const vt_raw = try cur.take(4);
-        const vt: Type = @fromBackingInt(@intCast(std.mem.readInt(u32, vt_raw[0..4], .little)));
-        metadata[i] = .{ .key = key, .value = try readValue(&cur, vt) };
+        const vt = try cur.readType();
+        kv.* = .{ .key = key, .value = try readValue(&cur, vt) };
     }
 
     var alignment: u64 = default_alignment;
     for (metadata) |kv| {
-        if (std.mem.eql(u8, kv.key, "general.alignment")) {
-            alignment = switch (kv.value) {
-                .u32 => |v| v,
-                .u64 => |v| v,
-                else => alignment,
-            };
-        }
+        if (!std.mem.eql(u8, kv.key, "general.alignment")) continue;
+        alignment = switch (kv.value) {
+            .u32 => |v| v,
+            .u64 => |v| v,
+            else => alignment,
+        };
     }
-    if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) return error.BadAlignment;
+    if (alignment == 0 or !std.math.isPowerOfTwo(alignment) or alignment > std.math.maxInt(u32)) return error.BadAlignment;
 
+    if (n_tensors > cur.remaining() / 24) return error.Truncated;
     const tensors = try allocator.alloc(TensorInfo, @intCast(n_tensors));
     errdefer allocator.free(tensors);
-    i = 0;
-    while (i < tensors.len) : (i += 1) {
+    for (tensors) |*info| {
         const name = try cur.string();
-        const n_dims_u32 = try cur.u32le();
+        const n_dims_u32 = try cur.readInt(u32);
         if (n_dims_u32 > 4) return error.TooManyDims;
         var dims: [4]u64 = @splat(1);
-        var d: usize = 0;
-        while (d < n_dims_u32) : (d += 1) dims[d] = try cur.u64le();
-        const ggml_type = try cur.u32le();
-        const offset = try cur.u64le();
-        tensors[i] = .{
+        for (dims[0..n_dims_u32]) |*d| d.* = try cur.readInt(u64);
+        const ggml_type = try cur.readInt(u32);
+        const offset = try cur.readInt(u64);
+        info.* = .{
             .name = name,
             .n_dims = @intCast(n_dims_u32),
             .dims = dims,
@@ -306,33 +300,33 @@ pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) (Error || error{Ou
 
     // Tensor data starts at the first `alignment`-aligned byte after the
     // header. Offsets are relative to that point.
-    const data_start = std.mem.alignForward(usize, cur.pos, @intCast(alignment));
-    if (data_start > bytes.len) return error.Truncated;
+    const align_usize: usize = @intCast(alignment);
+    const mask = align_usize - 1;
+    const data_start = std.math.add(usize, cur.pos, mask) catch return error.Truncated;
+    const aligned_start = data_start & ~mask;
+    if (aligned_start > bytes.len) return error.Truncated;
+    const data_len = bytes.len - aligned_start;
 
     for (tensors) |info| {
         if (info.ggml_type != 0) return error.TensorNotF32;
-        const start: usize = @intCast(info.offset);
-        const len: usize = std.math.cast(usize, info.count() * @sizeOf(f32)) orelse return error.Overflow;
-        if (start + len > bytes.len - data_start) return error.TensorOutOfBounds;
+        const elem_count = try info.checkedCount();
+        const byte_len_u64 = std.math.mul(u64, elem_count, @sizeOf(f32)) catch return error.Overflow;
+        const byte_len = std.math.cast(usize, byte_len_u64) orelse return error.Overflow;
+        const start = std.math.cast(usize, info.offset) orelse return error.TensorOutOfBounds;
+        const end = std.math.add(usize, start, byte_len) catch return error.TensorOutOfBounds;
+        if (end > data_len) return error.TensorOutOfBounds;
     }
 
     return .{
-        .bytes = bytes,
-        .alignment = alignment,
         .metadata = metadata,
         .tensors = tensors,
-        .data = bytes[data_start..],
+        .data = bytes[aligned_start..],
     };
 }
 
 // ---------------------------------------------------------------------------
 // Writer
 // ---------------------------------------------------------------------------
-
-pub const WriteKV = struct {
-    key: []const u8,
-    value: Value,
-};
 
 pub const WriteTensor = struct {
     name: []const u8,
@@ -346,9 +340,9 @@ fn writeString(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const
     try out.appendSlice(allocator, s);
 }
 
-fn writeInt(comptime T: type, out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: anytype) !void {
+fn writeInt(comptime T: type, out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: T) !void {
     var raw: [@sizeOf(T)]u8 = undefined;
-    std.mem.writeInt(T, &raw, @intCast(value), .little);
+    std.mem.writeInt(T, &raw, value, .little);
     try out.appendSlice(allocator, &raw);
 }
 
@@ -358,13 +352,13 @@ fn writeValue(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: Valu
         .i8 => |v| try out.append(allocator, @bitCast(v)),
         .boolean => |v| try out.append(allocator, @intFromBool(v)),
         .u16 => |v| try writeInt(u16, out, allocator, v),
-        .i16 => |v| try writeInt(u16, out, allocator, @as(u16, @bitCast(v))),
+        .i16 => |v| try writeInt(i16, out, allocator, v),
         .u32 => |v| try writeInt(u32, out, allocator, v),
-        .i32 => |v| try writeInt(u32, out, allocator, @as(u32, @bitCast(v))),
-        .f32 => |v| try writeInt(u32, out, allocator, @as(u32, @bitCast(v))),
+        .i32 => |v| try writeInt(i32, out, allocator, v),
+        .f32 => |v| try writeInt(u32, out, allocator, @bitCast(v)),
         .u64 => |v| try writeInt(u64, out, allocator, v),
-        .i64 => |v| try writeInt(u64, out, allocator, @as(u64, @bitCast(v))),
-        .f64 => |v| try writeInt(u64, out, allocator, @as(u64, @bitCast(v))),
+        .i64 => |v| try writeInt(i64, out, allocator, v),
+        .f64 => |v| try writeInt(u64, out, allocator, @bitCast(v)),
         .string => |s| try writeString(out, allocator, s),
         .array => return error.UnsupportedValue,
     }
@@ -374,7 +368,7 @@ fn writeValue(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: Valu
 /// Returns memory owned by `allocator`.
 pub fn write(
     allocator: std.mem.Allocator,
-    kvs: []const WriteKV,
+    kvs: []const KV,
     tensors: []const WriteTensor,
     alignment: u64,
 ) ![]u8 {
@@ -438,7 +432,7 @@ test "roundtrip metadata and tensors" {
 
     const a = [_]f32{ 0.5, -1.25, 3.0, 0.0 };
     const b = [_]f32{ 1.0, 2.0 };
-    const kvs = [_]WriteKV{
+    const kvs = [_]KV{
         .{ .key = "glp.mode", .value = .{ .string = "project" } },
         .{ .key = "glp.spec_version", .value = .{ .u32 = 2 } },
         .{ .key = "glp.alpha_default", .value = .{ .f32 = 4.0 } },
@@ -502,17 +496,27 @@ test "rejects quantized tensor payload" {
     const bytes = try write(allocator, &.{}, &.{.{ .name = "direction.1", .shape = &.{1}, .data = std.mem.sliceAsBytes(&a) }}, 32);
     defer allocator.free(bytes);
 
-    const file = try parse(allocator, bytes);
-    defer file.deinit(allocator);
-    // Locate the ggml type field of the single tensor: after name + n_dims +
-    // one dim. Re-serialize by hand instead of guessing offsets.
     var patched = try allocator.dupe(u8, bytes);
     defer allocator.free(patched);
-    const name_off = 24 + 8 + 8; // header + one string len + name len is variable; use the info we just parsed
-    _ = name_off;
-    // The parser exposes the type; patch it via a fresh file with type 2 by
-    // flipping the only type word (there is exactly one tensor info).
     const type_pos = std.mem.indexOf(u8, patched, "direction.1").? + "direction.1".len + 4 + 8;
     std.mem.writeInt(u32, patched[type_pos..][0..4], 2, .little);
     try std.testing.expectError(error.TensorNotF32, parse(allocator, patched));
+}
+
+test "rejects huge header counts and overflowing tensor offsets" {
+    const allocator = std.testing.allocator;
+    const a = [_]f32{1.0};
+    const bytes = try write(allocator, &.{}, &.{.{ .name = "direction.1", .shape = &.{1}, .data = std.mem.sliceAsBytes(&a) }}, 32);
+    defer allocator.free(bytes);
+
+    const huge_kv = try allocator.dupe(u8, bytes);
+    defer allocator.free(huge_kv);
+    std.mem.writeInt(u64, huge_kv[16..24], 1_000_000, .little);
+    try std.testing.expectError(error.Truncated, parse(allocator, huge_kv));
+
+    const huge_offset = try allocator.dupe(u8, bytes);
+    defer allocator.free(huge_offset);
+    const offset_pos = std.mem.indexOf(u8, huge_offset, "direction.1").? + "direction.1".len + 4 + 8 + 4;
+    std.mem.writeInt(u64, huge_offset[offset_pos..][0..8], std.math.maxInt(u64), .little);
+    try std.testing.expectError(error.TensorOutOfBounds, parse(allocator, huge_offset));
 }

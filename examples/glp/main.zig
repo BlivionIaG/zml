@@ -42,7 +42,7 @@ const Cli = union(enum) {
     smoke: struct {
         out: []const u8,
         width: usize,
-        layers: []const u8 = "0-23",
+        layers: []const u8 = "1-23",
         rank: u8 = 1,
         alpha: f32 = 1.0,
     },
@@ -54,7 +54,7 @@ const Cli = union(enum) {
         \\   glp smoke --out=<vector.gguf> --width=<n> [options]
         \\
         \\ derive options:
-        \\   --layers=<0-23 | 10,12,14>  Layers to steer (default: every captured layer)
+        \\   --layers=<1-23 | 10,12,14>  Layers to steer (default: 1..N-1; layer 0 omitted by default)
         \\   --alpha=<float>             glp.alpha_default (default: 1.0)
         \\   --base-model=<org/name>     Checkpoint recorded in general.base_model.0.name
         \\   --base-revision=<sha>       Checkpoint revision
@@ -62,7 +62,7 @@ const Cli = union(enum) {
         \\
         \\ smoke options:
         \\   --width=<n>                 Hidden size (required)
-        \\   --layers=<range>            Layers to steer (default: 0-23)
+        \\   --layers=<range>            Layers to steer (default: 1-23)
         \\   --rank=<k>                  Basis rank (default: 1)
         \\
     ;
@@ -228,9 +228,7 @@ fn derive(allocator: std.mem.Allocator, io: std.Io, args: anytype) !void {
         .contrast = args.contrast,
         .base_model = .{
             .name = args.base_model,
-            .organization = null,
             .version = args.base_revision,
-            .repo_url = args.base_model,
         },
     });
     defer allocator.free(bytes);
@@ -278,10 +276,12 @@ fn smoke(allocator: std.mem.Allocator, io: std.Io, args: anytype) !void {
     log.info("wrote {s}: {d} layers, width {d}, rank {d}", .{ args.out, layers.items.len, args.width, args.rank });
 }
 
-/// `null` selects every layer; otherwise a comma list of `N` or `A-B` ranges.
+/// `null` selects layers `1..num_layers-1` (layer 0 is producer-gated per GLP.md);
+/// otherwise a comma list of `N` or `A-B` ranges.
 fn parseLayers(allocator: std.mem.Allocator, text: ?[]const u8, num_layers: usize) ![]bool {
     const selected = try allocator.alloc(bool, num_layers);
     @memset(selected, text == null);
+    if (text == null and num_layers > 0) selected[0] = false;
     const spec_text = text orelse return selected;
 
     var it = std.mem.splitScalar(u8, spec_text, ',');

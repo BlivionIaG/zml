@@ -6,6 +6,7 @@
 //! around.
 
 const std = @import("std");
+const zml = @import("zml/core");
 
 pub const magic = "ZMLH";
 pub const version: u32 = 1;
@@ -31,14 +32,44 @@ pub const Capture = struct {
         self.allocator.free(self.rows);
     }
 
-    pub fn setLayer(self: *Capture, layer_index: usize, row: []const f32) void {
-        std.debug.assert(layer_index < self.num_layers);
-        std.debug.assert(row.len == self.width);
-        @memcpy(self.rows[layer_index * self.width ..][0..self.width], row);
-    }
+    /// Read `row` of `hidden` (`{ .batch = 1, .seq, .d }`) into this capture's
+    /// slot for `layer_index`. A failed host read disables the capture instead
+    /// of aborting generation.
+    pub fn recordLayer(self: *Capture, allocator: std.mem.Allocator, io: std.Io, layer_index: usize, hidden: zml.Buffer, row: usize) void {
+        if (self.disabled) return;
+        const shape = hidden.shape();
+        const width: usize = @intCast(shape.dim(.d));
+        const dtype = shape.dtype();
+        const element_size: usize = @intCast(dtype.sizeOf());
+        if (width != self.width or layer_index >= self.num_layers or row >= @as(usize, @intCast(shape.dim(.seq))) or !dtype.isFloat()) {
+            self.disabled = true;
+            return;
+        }
+        const slice = hidden.toSliceAlloc(allocator, io) catch |e| {
+            std.log.warn("glp capture: {s}", .{@errorName(e)});
+            self.disabled = true;
+            return;
+        };
+        defer slice.free(allocator);
 
-    pub fn layerRow(self: *const Capture, layer_index: usize) []const f32 {
-        return self.rows[layer_index * self.width ..][0..self.width];
+        const offset = row * width * element_size;
+        if (slice.bytes.len < offset + width * element_size) {
+            self.disabled = true;
+            return;
+        }
+        for (0..width) |i| {
+            const bytes = slice.bytes[offset + i * element_size ..];
+            const value: f32 = switch (dtype) {
+                .f32 => @bitCast(std.mem.readInt(u32, bytes[0..4], .little)),
+                .bf16 => @bitCast(@as(u32, std.mem.readInt(u16, bytes[0..2], .little)) << 16),
+                .f16 => @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bytes[0..2], .little)))),
+                else => {
+                    self.disabled = true;
+                    return;
+                },
+            };
+            self.rows[layer_index * width + i] = value;
+        }
     }
 
     pub fn toBytes(self: *const Capture, allocator: std.mem.Allocator) ![]u8 {
@@ -96,7 +127,7 @@ test "capture roundtrip" {
     var capture = try Capture.init(allocator, 3, 2);
     defer capture.deinit();
     const rows = [_]f32{ 1, 2, 3, 4, 5, -6 };
-    for (0..3) |i| capture.setLayer(i, rows[i * 2 ..][0..2]);
+    @memcpy(capture.rows, &rows);
 
     const bytes = try capture.toBytes(allocator);
     defer allocator.free(bytes);
