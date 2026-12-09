@@ -16,10 +16,15 @@ pub const CompilationParameters = struct {
     cache: model.Cache,
     attention_metadata: zml.attention.Metadata,
     attention_parameters: zml.attention.Parameters,
+    /// Sliding-window layers always run on the stablehlo mask path: the
+    /// flash-attention kernels have no local window.
+    sliding_attention_metadata: zml.attention.Metadata = .{ .stablehlo = {} },
+    sliding_attention_parameters: zml.attention.Parameters = .{ .stablehlo = {} },
     seqlen: u32,
     meshes: common.Meshes,
+    steering: ?*const zml.glp.Vector = null,
 
-    pub fn init(mdl: model.Model, config: model.Config, seqlen: u32, backend: zml.attention.Backend, meshes: common.Meshes) CompilationParameters {
+    pub fn init(mdl: model.Model, config: model.Config, seqlen: u32, backend: zml.attention.Backend, meshes: common.Meshes, steering: ?*const zml.glp.Vector) CompilationParameters {
         stdx.debug.assert(seqlen >= config.conv_L_cache, "seqlen ({}) must be at least conv_L_cache ({})", .{ seqlen, config.conv_L_cache });
         const cache: model.Cache = .{
             .kv = .init(.init(.{
@@ -27,7 +32,7 @@ pub const CompilationParameters = struct {
                 .batch = 1,
                 .k = seqlen,
                 .h = config.num_key_value_heads,
-                .hd = config.hidden_size / config.num_attention_heads,
+                .hd = config.headDim(),
             }, mdl.embed_tokens.weight.dtype()), meshes.model),
             .conv = .init(.init(.{
                 .layer = mdl.num_conv_layers,
@@ -46,6 +51,7 @@ pub const CompilationParameters = struct {
             .attention_parameters = .init(.fromBackend(backend)),
             .seqlen = seqlen,
             .meshes = meshes,
+            .steering = steering,
         };
     }
 };
@@ -68,6 +74,8 @@ pub const CompiledModel = struct {
     prefill: KernelExe,
     decode: KernelExe,
     params: CompilationParameters,
+    steering: ?*const zml.glp.Vector,
+    capture: ?*zml.glp.capture.Capture,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -76,6 +84,8 @@ pub const CompiledModel = struct {
         loaded_model: *const model.LoadedModel,
         mdl: model.Model,
         opts: CompilationParameters,
+        steering: ?*const zml.glp.Vector,
+        capture: ?*zml.glp.capture.Capture,
         progress: *std.Progress.Node,
     ) !CompiledModel {
         const prefill = try compileKernel(allocator, io, platform, mdl, opts, opts.seqlen, .prefill, progress);
@@ -86,6 +96,8 @@ pub const CompiledModel = struct {
             .prefill = prefill,
             .decode = decode,
             .params = opts,
+            .steering = steering,
+            .capture = capture,
         };
     }
 
@@ -101,33 +113,42 @@ pub const KernelExe = struct {
     embed: zml.FnExe(model.TokenEmbedding.forward),
     conv: zml.FnExe(model.DecoderLayer.forward),
     self_attn: zml.FnExe(model.DecoderLayer.forward),
+    sliding_attn: ?zml.FnExe(model.DecoderLayer.forward),
     sample: zml.FnExe(model.LmHead.forward),
+    glp: ?zml.FnExe(zml.glp.apply),
 
     pub fn deinit(self: *const KernelExe) void {
         self.embed.deinit();
         self.conv.deinit();
         self.self_attn.deinit();
+        if (self.sliding_attn) |*exe| exe.deinit();
         self.sample.deinit();
+        if (self.glp) |*exe| exe.deinit();
     }
 };
 
 pub const KernelRunner = struct {
     embed: zml.FnExe(model.TokenEmbedding.forward).Runner(.{.embedding}),
     layers: []zml.FnExe(model.DecoderLayer.forward).Runner(.{.layer}),
+    kinds: []model.OperatorKind,
     sample: zml.FnExe(model.LmHead.forward).Runner(.{ .lm_head, .embed_tokens }),
 
-    pub fn init(allocator: std.mem.Allocator, exe: *const KernelExe, buffers: *const model.Buffers) !KernelRunner {
+    pub fn init(allocator: std.mem.Allocator, exe: *const KernelExe, mdl: model.Model, buffers: *const model.Buffers) !KernelRunner {
         var embed = try zml.FnExe(model.TokenEmbedding.forward).Runner(.{.embedding}).init(&exe.embed, allocator, .{ .embedding = buffers.embed_tokens });
         errdefer embed.deinit(allocator);
 
         const layers = try allocator.alloc(zml.FnExe(model.DecoderLayer.forward).Runner(.{.layer}), buffers.layers.len);
         errdefer allocator.free(layers);
+        const kinds = try allocator.alloc(model.OperatorKind, buffers.layers.len);
+        errdefer allocator.free(kinds);
         var initialized_layers: usize = 0;
         errdefer for (layers[0..initialized_layers]) |*layer| layer.deinit(allocator);
-        for (layers, buffers.layers) |*layer, layer_buffers| {
-            const layer_exe: *const zml.FnExe(model.DecoderLayer.forward) = switch (layer_buffers.operator) {
+        for (layers, kinds, buffers.layers, mdl.layers) |*layer, *kind, layer_buffers, mdl_layer| {
+            kind.* = mdl_layer.operatorKind();
+            const layer_exe: *const zml.FnExe(model.DecoderLayer.forward) = switch (kind.*) {
                 .conv => &exe.conv,
-                .self_attn => &exe.self_attn,
+                .full_attention => &exe.self_attn,
+                .sliding_attention => if (exe.sliding_attn) |_| &exe.sliding_attn.? else @panic("model has a sliding_attention layer but no sliding kernel was compiled"),
             };
             layer.* = try zml.FnExe(model.DecoderLayer.forward).Runner(.{.layer}).init(layer_exe, allocator, .{ .layer = layer_buffers });
             initialized_layers += 1;
@@ -139,22 +160,26 @@ pub const KernelRunner = struct {
         });
         errdefer sample.deinit(allocator);
 
-        return .{ .embed = embed, .layers = layers, .sample = sample };
+        return .{ .embed = embed, .layers = layers, .kinds = kinds, .sample = sample };
     }
 
     pub fn deinit(self: *KernelRunner, allocator: std.mem.Allocator) void {
         self.embed.deinit(allocator);
         for (self.layers) |*layer| layer.deinit(allocator);
         allocator.free(self.layers);
+        allocator.free(self.kinds);
         self.sample.deinit(allocator);
     }
 };
 
 pub fn run(
+    allocator: std.mem.Allocator,
     runner: *KernelRunner,
     args: Args,
     conv_cache_index_buffer: *zml.Buffer,
     kv_cache_index_buffer: *zml.Buffer,
+    glp: ?*zml.glp.Runtime,
+    capture: ?*zml.glp.capture.Capture,
 ) void {
     var hidden_buffer: zml.Buffer = undefined;
     runner.embed.run(args.io, .{
@@ -165,7 +190,19 @@ pub fn run(
     }, .{});
     defer hidden_buffer.deinit();
 
-    for (runner.layers) |*layer| {
+    const capture_row: ?usize = if (capture) |_| b: {
+        const active = args.active_length_buf.getValue(u32, args.io) catch break :b null;
+        break :b @intCast(active - 1);
+    } else null;
+
+    for (runner.layers, 0..) |*layer, layer_index| {
+        // Sliding-window layers are compiled against the stablehlo backend,
+        // whose metadata is empty; flash-attention layers keep the buffers the
+        // session built for the selected backend.
+        const attention_metadata: zml.Bufferized(zml.attention.Metadata) = switch (runner.kinds[layer_index]) {
+            .sliding_attention => .{ .stablehlo = {} },
+            else => args.attention_metadata_buffers,
+        };
         layer.run(args.io, .{
             .inputs = .{
                 .hidden = hidden_buffer,
@@ -174,7 +211,7 @@ pub fn run(
                 .cache = args.cache_buffers.*,
                 .conv_cache_index = conv_cache_index_buffer.*,
                 .kv_cache_index = kv_cache_index_buffer.*,
-                .attention_metadata = args.attention_metadata_buffers,
+                .attention_metadata = attention_metadata,
             },
             .outputs = .{
                 .hidden = &hidden_buffer,
@@ -183,6 +220,12 @@ pub fn run(
                 .kv_cache_index = kv_cache_index_buffer,
             },
         }, .{});
+        if (glp) |steering| steering.projectLayer(args.io, layer_index, &hidden_buffer);
+        if (capture) |capture_| {
+            if (!capture_.complete and capture_row != null) {
+                zml.glp.captureLayer(capture_, allocator, args.io, layer_index, hidden_buffer, capture_row.?);
+            }
+        }
     }
 
     runner.sample.run(args.io, .{
@@ -215,9 +258,56 @@ fn compileKernel(
     errdefer conv_layer.deinit();
     const attn_layer = try compileLayer(allocator, io, platform, mdl, opts, seqlen, .full_attention, phase, progress);
     errdefer attn_layer.deinit();
+    const has_sliding = for (mdl.layers) |layer| {
+        if (layer.operatorKind() == .sliding_attention) break true;
+    } else false;
+    const sliding_layer = if (has_sliding)
+        try compileLayer(allocator, io, platform, mdl, opts, seqlen, .sliding_attention, phase, progress)
+    else
+        null;
+    errdefer if (sliding_layer) |*exe| exe.deinit();
     const sample = try compileSample(allocator, io, platform, mdl, opts, seqlen, phase, progress);
     errdefer sample.deinit();
-    return .{ .embed = embed, .conv = conv_layer, .self_attn = attn_layer, .sample = sample };
+    const glp = if (opts.steering != null)
+        try compileGlp(allocator, io, platform, mdl, opts, seqlen, phase, progress)
+    else
+        null;
+    errdefer if (glp) |*exe| exe.deinit();
+    return .{
+        .embed = embed,
+        .conv = conv_layer,
+        .self_attn = attn_layer,
+        .sliding_attn = sliding_layer,
+        .sample = sample,
+        .glp = glp,
+    };
+}
+
+fn compileGlp(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    platform: *zml.Platform,
+    mdl: model.Model,
+    opts: CompilationOptions,
+    seqlen: u32,
+    phase: Phase,
+    progress: *std.Progress.Node,
+) !zml.FnExe(zml.glp.apply) {
+    progress.increaseEstimatedTotalItems(1);
+    var node = progress.start(phase.startMessage("glp steering"), 1);
+    defer node.end();
+    const from: std.Io.Timestamp = .now(io, .awake);
+    defer phase.logCompileDone(log, "glp steering", io, from);
+
+    const steering = opts.steering.?;
+    return zml.FnExe(zml.glp.apply).compile(allocator, io, platform, .{
+        .meshes = &opts.meshes.all(),
+        .program_name = phase.programName("lfm2", "glp"),
+    }, .{.{
+        .hidden = zml.Tensor.init(.{ .batch = opts.batch_dim, .seq = seqlen, .d = opts.hidden_dim }, mdl.embed_tokens.weight.dtype()),
+        .directions = zml.Tensor.init(.{ .rank = steering.rank, .d = steering.width }, .f32),
+        .alphas = zml.Tensor.init(.{ .rank = steering.rank }, .f32),
+    }});
 }
 
 fn compileEmbed(
@@ -259,6 +349,7 @@ fn compileLayer(
     const label = switch (kind) {
         .conv => "conv layer",
         .full_attention => "attn layer",
+        .sliding_attention => "sliding-attn layer",
     };
     progress.increaseEstimatedTotalItems(1);
     var node = progress.start(phase.startMessage(label), 1);
@@ -267,16 +358,16 @@ fn compileLayer(
     defer phase.logCompileDone(log, label, io, from);
 
     const layer = for (mdl.layers) |candidate| {
-        const candidate_kind: model.OperatorKind = switch (candidate.operator) {
-            .conv => .conv,
-            .self_attn => .full_attention,
-        };
-        if (candidate_kind == kind) break candidate;
+        if (candidate.operatorKind() == kind) break candidate;
     } else unreachable;
 
     return zml.FnExe(model.DecoderLayer.forward).compile(allocator, io, platform, .{
         .meshes = &opts.meshes.all(),
-        .program_name = phase.programName("lfm2", if (kind == .conv) "conv_layer" else "attn_layer"),
+        .program_name = phase.programName("lfm2", switch (kind) {
+            .conv => "conv_layer",
+            .full_attention => "attn_layer",
+            .sliding_attention => "sliding_attn_layer",
+        }),
     }, .{.{
         .layer = layer,
         .hidden = zml.Tensor.init(.{ .batch = opts.batch_dim, .seq = seqlen, .d = opts.hidden_dim }, mdl.embed_tokens.weight.dtype()),
@@ -285,8 +376,14 @@ fn compileLayer(
         .cache = opts.cache,
         .conv_cache_index = zml.Tensor.init(.{}, .u32),
         .kv_cache_index = zml.Tensor.init(.{}, .u32),
-        .attention_metadata = opts.attention_metadata,
-        .attention_parameters = opts.attention_parameters,
+        .attention_metadata = switch (kind) {
+            .sliding_attention => opts.sliding_attention_metadata,
+            else => opts.attention_metadata,
+        },
+        .attention_parameters = switch (kind) {
+            .sliding_attention => opts.sliding_attention_parameters,
+            else => opts.attention_parameters,
+        },
         .conv_parameters = .{ .is_prefill = phase.isPrefill() },
     }});
 }

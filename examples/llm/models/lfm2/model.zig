@@ -9,47 +9,131 @@ const inference = @import("inference.zig");
 const log = std.log.scoped(.lfm);
 
 pub const Config = struct {
-    architectures: []const []const u8,
-    block_auto_adjust_ff_dim: bool,
-    block_dim: u32,
-    block_ff_dim: u32,
-    block_ffn_dim_multiplier: f32,
-    block_mlp_init_scale: f32,
-    block_multiple_of: u32,
-    block_norm_eps: f32,
-    block_out_init_scale: f32,
-    block_use_swiglu: bool,
-    block_use_xavier_init: bool,
+    architectures: ?[]const []const u8 = null,
+    block_auto_adjust_ff_dim: ?bool = null,
+    block_dim: ?u32 = null,
+    block_ff_dim: ?u32 = null,
+    block_ffn_dim_multiplier: ?f32 = null,
+    block_mlp_init_scale: ?f32 = null,
+    block_multiple_of: ?u32 = null,
+    block_norm_eps: ?f32 = null,
+    block_out_init_scale: ?f32 = null,
+    block_use_swiglu: ?bool = null,
+    block_use_xavier_init: ?bool = null,
     bos_token_id: u32,
     conv_L_cache: u32,
-    conv_bias: bool,
-    conv_dim: u32,
-    conv_use_xavier_init: bool,
-    dtype: []const u8,
+    conv_bias: bool = false,
+    conv_dim: ?u32 = null,
+    conv_use_xavier_init: ?bool = null,
+    dtype: ?[]const u8 = null,
     eos_token_id: u32,
+    /// Explicit per-head width on LFM3; LFM2 derives it from hidden_size.
+    head_dim: ?u32 = null,
     hidden_size: u32,
-    initializer_range: f32,
+    initializer_range: ?f32 = null,
     intermediate_size: u32,
     layer_types: []const []const u8,
     max_position_embeddings: u32,
     model_type: []const u8,
     norm_eps: f32,
     num_attention_heads: u32,
-    num_heads: u32,
+    num_heads: ?u32 = null,
     num_hidden_layers: u32,
     num_key_value_heads: u32,
     pad_token_id: u32,
-    rope_theta: f32,
-    tie_embedding: bool,
-    transformers_version: []const u8,
-    use_cache: bool,
-    use_pos_enc: bool,
+    /// LFM3 keeps one rope config per attention layer type.
+    rope_parameters: ?RopeParameters = null,
+    rope_theta: ?f32 = null,
+    sliding_window: ?u32 = null,
+    tie_embedding: ?bool = null,
+    tie_word_embeddings: ?bool = null,
+    transformers_version: ?[]const u8 = null,
+    use_cache: ?bool = null,
+    use_pos_enc: ?bool = null,
+    /// LFM3 normalises the operator/FFN outputs before the residual adds.
+    use_sandwich_norm: bool = false,
     vocab_size: u32,
+
+    pub fn headDim(self: Config) usize {
+        return @intCast(self.head_dim orelse self.hidden_size / self.num_attention_heads);
+    }
+
+    pub fn ropeOpts(self: Config, kind: OperatorKind) zml.nn.RopeOpts {
+        const ropes = self.rope_parameters;
+        const rope = if (ropes) |params| switch (kind) {
+            .full_attention => params.full_attention,
+            .sliding_attention => params.sliding_attention,
+            .conv => null,
+        } else null;
+        const theta = if (rope) |r| r.rope_theta else (self.rope_theta orelse 10000.0);
+        const partial = if (rope) |r| r.partial_rotary_factor else 1.0;
+        const rope_type = if (rope) |r| r.rope_type else "default";
+        const scaling: zml.nn.RopeOpts.Scaling = if (std.mem.eql(u8, rope_type, "proportional"))
+            .{ .proportional = .{ .rope_theta = theta, .partial_rotary_factor = partial } }
+        else if (std.mem.eql(u8, rope_type, "default"))
+            .{ .default = .{ .rope_theta = theta } }
+        else
+            @panic("LFM: unsupported rope_type");
+        return .{ .layout = .real_im_pass, .scaling = scaling };
+    }
 };
+
+pub const RopeConfig = struct {
+    partial_rotary_factor: f32 = 1.0,
+    rope_theta: f32 = 10000.0,
+    rope_type: []const u8 = "default",
+};
+
+pub const RopeParameters = struct {
+    full_attention: ?RopeConfig = null,
+    sliding_attention: ?RopeConfig = null,
+};
+
+/// LFM3-Omni nests the text backbone config under `text_config`; text-only
+/// LFM2/LFM3 checkpoints are flat.
+pub const ConfigFile = struct { text_config: ?Config = null };
+
+pub const ParsedConfig = union(enum) {
+    flat: std.json.Parsed(Config),
+    nested: std.json.Parsed(ConfigFile),
+
+    pub fn deinit(self: *ParsedConfig) void {
+        switch (self.*) {
+            inline else => |*parsed| parsed.deinit(),
+        }
+    }
+
+    pub fn value(self: *const ParsedConfig) Config {
+        return switch (self.*) {
+            .flat => |parsed| parsed.value,
+            .nested => |parsed| parsed.value.text_config.?,
+        };
+    }
+
+    /// Checkpoint tensor prefix: the text backbone of an omni checkpoint is
+    /// stored under `model.language_model`.
+    pub fn weightsPrefix(self: *const ParsedConfig) []const u8 {
+        return switch (self.*) {
+            .flat => "model",
+            .nested => "model.language_model",
+        };
+    }
+};
+
+fn parseConfigFile(allocator: std.mem.Allocator, io: std.Io, repo: std.Io.Dir) !ParsedConfig {
+    if (common.parseConfig(Config, allocator, io, repo)) |flat| {
+        return .{ .flat = flat };
+    } else |flat_err| {
+        var nested = common.parseConfig(ConfigFile, allocator, io, repo) catch return flat_err;
+        errdefer nested.deinit();
+        if (nested.value.text_config == null) return flat_err;
+        return .{ .nested = nested };
+    }
+}
 
 pub const LoadedModel = struct {
     inner: Model,
-    parsed_config: std.json.Parsed(Config),
+    parsed_config: ParsedConfig,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -58,11 +142,11 @@ pub const LoadedModel = struct {
         store: zml.io.TensorStore.View,
         generation: common.GenerationOptions,
     ) !LoadedModel {
-        const parsed_config = try common.parseConfig(Config, allocator, io, repo);
+        var parsed_config = try parseConfigFile(allocator, io, repo);
         errdefer parsed_config.deinit();
 
         return .{
-            .inner = .init(allocator, store, parsed_config.value, generation),
+            .inner = .init(allocator, store, parsed_config.value(), generation, parsed_config.weightsPrefix()),
             .parsed_config = parsed_config,
         };
     }
@@ -117,10 +201,18 @@ pub const LoadedModel = struct {
         backend: zml.attention.Backend,
         meshes: common.Meshes,
         seqlen: usize,
+        steering: ?*const zml.glp.Vector,
+        capture: ?*zml.glp.capture.Capture,
         progress: *std.Progress.Node,
     ) !inference.CompiledModel {
-        const params = inference.CompilationParameters.init(self.inner, self.parsed_config.value, @intCast(seqlen), backend, meshes);
-        return inference.CompiledModel.init(allocator, io, @constCast(platform), self, self.inner, params, progress);
+        const config = self.parsed_config.value();
+        const params = inference.CompilationParameters.init(self.inner, config, @intCast(seqlen), backend, meshes, steering);
+        return inference.CompiledModel.init(allocator, io, @constCast(platform), self, self.inner, params, steering, capture, progress);
+    }
+
+    pub fn glpLimits(self: *const LoadedModel) zml.glp.Limits {
+        const config = self.parsed_config.value();
+        return .{ .hidden_size = config.hidden_size, .num_layers = config.num_hidden_layers };
     }
 };
 
@@ -138,8 +230,9 @@ pub const Model = struct {
         root_store: zml.io.TensorStore.View,
         config: Config,
         generation: common.GenerationOptions,
+        weights_prefix: []const u8,
     ) Model {
-        const store = root_store.withPrefix("model");
+        const store = root_store.withPrefix(weights_prefix);
         stdx.debug.assert(config.layer_types.len == config.num_hidden_layers, "Expected layer_types len {} to match num_hidden_layers {}", .{ config.layer_types.len, config.num_hidden_layers });
 
         const layers = allocator.alloc(DecoderLayer, config.num_hidden_layers) catch unreachable;
@@ -150,7 +243,7 @@ pub const Model = struct {
             const kind = DecoderLayer.parseOperatorKind(config.layer_types[i]);
             switch (kind) {
                 .conv => num_conv_layers += 1,
-                .full_attention => num_attention_layers += 1,
+                .full_attention, .sliding_attention => num_attention_layers += 1,
             }
             layer.* = DecoderLayer.init(config, layer_store, kind);
         }
@@ -330,13 +423,17 @@ pub const LmHead = struct {
     }
 };
 
-pub const OperatorKind = enum { conv, full_attention };
+pub const OperatorKind = enum { conv, full_attention, sliding_attention };
+
 const Operator = union(enum) { conv: ShortConv, self_attn: Attention };
 
 pub const DecoderLayer = struct {
     operator: Operator,
     operator_norm: RmsNorm,
     ffn_norm: RmsNorm,
+    /// LFM3 sandwich norms, applied to the sublayer outputs before the adds.
+    post_operator_norm: ?RmsNorm,
+    post_ffn_norm: ?RmsNorm,
     feed_forward: Mlp,
 
     pub const Input = struct {
@@ -366,19 +463,38 @@ pub const DecoderLayer = struct {
         };
     }
 
+    pub fn operatorKind(self: DecoderLayer) OperatorKind {
+        return switch (self.operator) {
+            .conv => .conv,
+            .self_attn => |attn| if (attn.window != null) .sliding_attention else .full_attention,
+        };
+    }
+
     pub fn init(config: Config, store: zml.io.TensorStore.View, kind: OperatorKind) DecoderLayer {
         const operator_norm = RmsNorm.init(store.withPrefix("operator_norm"), config.norm_eps, .d);
         const ffn_norm = RmsNorm.init(store.withPrefix("ffn_norm"), config.norm_eps, .d);
+        const post_operator_norm = if (config.use_sandwich_norm)
+            RmsNorm.init(store.withPrefix("post_operator_norm"), config.norm_eps, .d)
+        else
+            null;
+        const post_ffn_norm = if (config.use_sandwich_norm)
+            RmsNorm.init(store.withPrefix("post_ffn_norm"), config.norm_eps, .d)
+        else
+            null;
         const feed_forward = Mlp.init(store.withPrefix("feed_forward"));
         const operator: Operator = switch (kind) {
             .conv => .{ .conv = ShortConv.init(config, store.withPrefix("conv")) },
-            .full_attention => .{ .self_attn = Attention.init(config, store.withPrefix("self_attn")) },
+            .full_attention, .sliding_attention => .{
+                .self_attn = Attention.init(config, store.withPrefix("self_attn"), kind),
+            },
         };
 
         return .{
             .operator = operator,
             .operator_norm = operator_norm,
             .ffn_norm = ffn_norm,
+            .post_operator_norm = post_operator_norm,
+            .post_ffn_norm = post_ffn_norm,
             .feed_forward = feed_forward,
         };
     }
@@ -417,10 +533,15 @@ pub const DecoderLayer = struct {
             },
         };
 
-        const x = input.hidden.add(residual);
+        var operator_output = residual;
+        if (self.post_operator_norm) |norm| operator_output = norm.forward(operator_output);
+        const x = input.hidden.add(operator_output);
+
+        var ffn_output = self.feed_forward.forward(self.ffn_norm.forward(x));
+        if (self.post_ffn_norm) |norm| ffn_output = norm.forward(ffn_output);
 
         return .{
-            .hidden = x.add(self.feed_forward.forward(self.ffn_norm.forward(x))).reuseBuffer(input.hidden),
+            .hidden = x.add(ffn_output).reuseBuffer(input.hidden),
             .cache = cache.reuseBuffer(input.cache),
             .conv_cache_index = conv_cache_index.reuseBuffer(input.conv_cache_index),
             .kv_cache_index = kv_cache_index.reuseBuffer(input.kv_cache_index),
@@ -434,6 +555,8 @@ pub const DecoderLayer = struct {
         }
         RmsNorm.unloadBuffers(&self.operator_norm);
         RmsNorm.unloadBuffers(&self.ffn_norm);
+        if (self.post_operator_norm) |*norm| RmsNorm.unloadBuffers(norm);
+        if (self.post_ffn_norm) |*norm| RmsNorm.unloadBuffers(norm);
         Mlp.unloadBuffers(&self.feed_forward);
     }
 };
@@ -450,7 +573,10 @@ pub const ShortConv = struct {
         stdx.debug.assert(!config.conv_bias, "conv_bias is not supported.", .{});
         return .{
             .in_proj = .init(store.withPrefix("in_proj").createTensor("weight", .{ .out, .d }, .model, .{ .out = .model, .d = .replicated }), null, .d),
-            .out_proj = .init(store.withPrefix("out_proj").createTensor("weight", .{ .out, .d }, .model, .{ .out = .replicated, .d = .model }), null, .d),
+            .out_proj = if (store.withPrefix("out_proj").maybeCreateTensor("weight", .{ .out, .d }, .model, .{ .out = .replicated, .d = .model })) |weight|
+                .init(weight, null, .d)
+            else
+                .init(store.withPrefix("o_proj").createTensor("weight", .{ .out, .d }, .model, .{ .out = .replicated, .d = .model }), null, .d),
             .kernel = store.createReplicatedTensor("conv.weight", .{ .out, .in, .kernel_size }),
             .config = config,
         };
@@ -514,25 +640,52 @@ pub const Attention = struct {
     k_proj: Linear,
     v_proj: Linear,
     out_proj: Linear,
-    q_layernorm: RmsNorm,
-    k_layernorm: RmsNorm,
+    /// LFM3 multiplies the attention output by a per-head sigmoid gate.
+    gate_proj: ?Linear,
+    q_norm: RmsNorm,
+    k_norm: RmsNorm,
+    num_heads: usize,
     head_dim: usize,
     num_key_value_groups: usize,
     rope_opts: zml.nn.RopeOpts,
+    /// Non-null on `sliding_attention` layers; the stablehlo backend masks to
+    /// the window, no other backend supports it.
+    window: ?u32,
 
-    pub fn init(config: Config, store: zml.io.TensorStore.View) Attention {
-        const head_dim = config.hidden_size / config.num_attention_heads;
+    pub fn init(config: Config, store: zml.io.TensorStore.View, kind: OperatorKind) Attention {
+        const head_dim = config.headDim();
+        const num_heads = config.num_attention_heads;
         const num_key_value_groups = config.num_attention_heads / config.num_key_value_heads;
+        // LFM2 checkpoints name the per-head norms q_layernorm/k_layernorm,
+        // LFM3 names them q_norm/k_norm.
+        const q_norm = RmsNorm.maybeInit(store.withPrefix("q_norm"), config.norm_eps, .hd) orelse
+            RmsNorm.init(store.withPrefix("q_layernorm"), config.norm_eps, .hd);
+        const k_norm = RmsNorm.maybeInit(store.withPrefix("k_norm"), config.norm_eps, .hd) orelse
+            RmsNorm.init(store.withPrefix("k_layernorm"), config.norm_eps, .hd);
+        const gate_proj: ?Linear = if (store.withPrefix("gate_proj").maybeCreateTensor("weight", .{ .out, .d }, .model, .{ .out = .model, .d = .replicated })) |weight|
+            .init(weight, store.withPrefix("gate_proj").maybeCreateTensor("bias", .{.out}, .model, .{ .out = .model }), .d)
+        else
+            null;
+
         return .{
             .q_proj = .init(store.withPrefix("q_proj").createTensor("weight", .{ .out, .d }, .model, .{ .out = .model, .d = .replicated }), null, .d),
             .k_proj = .init(store.withPrefix("k_proj").createTensor("weight", .{ .out, .d }, .model, .{ .out = .model, .d = .replicated }), null, .d),
             .v_proj = .init(store.withPrefix("v_proj").createTensor("weight", .{ .out, .d }, .model, .{ .out = .model, .d = .replicated }), null, .d),
-            .out_proj = .init(store.withPrefix("out_proj").createTensor("weight", .{ .out, .d }, .model, .{ .out = .replicated, .d = .model }), null, .d),
-            .q_layernorm = RmsNorm.init(store.withPrefix("q_layernorm"), config.norm_eps, .hd),
-            .k_layernorm = RmsNorm.init(store.withPrefix("k_layernorm"), config.norm_eps, .hd),
+            .out_proj = if (store.withPrefix("out_proj").maybeCreateTensor("weight", .{ .out, .d }, .model, .{ .out = .replicated, .d = .model })) |weight|
+                .init(weight, null, .d)
+            else
+                .init(store.withPrefix("o_proj").createTensor("weight", .{ .out, .d }, .model, .{ .out = .replicated, .d = .model }), null, .d),
+            .gate_proj = gate_proj,
+            .q_norm = q_norm,
+            .k_norm = k_norm,
+            .num_heads = num_heads,
             .head_dim = head_dim,
             .num_key_value_groups = num_key_value_groups,
-            .rope_opts = .{ .layout = .real_im_pass, .scaling = .{ .default = .{ .rope_theta = config.rope_theta } } },
+            .rope_opts = config.ropeOpts(kind),
+            .window = switch (kind) {
+                .sliding_attention => config.sliding_window orelse @panic("sliding_attention layer requires sliding_window in config"),
+                else => null,
+            },
         };
     }
 
@@ -551,8 +704,8 @@ pub const Attention = struct {
         var k = self.k_proj.forward(x_qkv).splitAxis(-1, .{ .h = .auto, .hd = self.head_dim });
         var v = self.v_proj.forward(x_qkv).splitAxis(-1, .{ .h = .auto, .hd = self.head_dim });
 
-        q = self.q_layernorm.forward(q);
-        k = self.k_layernorm.forward(k);
+        q = self.q_norm.forward(q);
+        k = self.k_norm.forward(k);
 
         const token_positions = b: {
             const sh = tokens_position_offset.shape().insert(.last, .{ .seq = x.dim(.seq) });
@@ -573,32 +726,41 @@ pub const Attention = struct {
         stdx.debug.assert(q.dim(.batch) == 1, "LFM attention currently expects batch size 1 for flash attention backend, got {}", .{q.dim(.batch)});
         const mesh = zml.Compiler.current().mesh(.model);
         const partitioning: zml.attention.Partitioning = .head(.model);
-        const attn = switch (attention_parameters) {
-            .stablehlo => zml.attention.attention(
+        const opts: zml.attention.Options = .{ .causal = true, .window = self.window };
+        var attn = switch (attention_parameters) {
+            .stablehlo => zml.attention.attentionOpts(
                 q,
                 k,
                 v,
                 tokens_position_offset,
                 attention_metadata,
                 attention_parameters,
+                opts,
                 mesh,
                 partitioning,
-            ).merge(.{ .d = .{ .h, .hd } }),
-            else => zml.attention.attention(
+            ).rename(.{ .q = .seq }),
+            else => zml.attention.attentionOpts(
                 q.squeeze(.batch),
                 k.squeeze(.batch),
                 v.squeeze(.batch),
                 tokens_position_offset.squeeze(.batch),
                 attention_metadata,
                 attention_parameters,
+                opts,
                 mesh,
                 partitioning,
-            ).merge(.{ .d = .{ .h, .hd } })
-                .rename(.{ .q = .seq })
+            ).rename(.{ .q = .seq })
                 .insertAxes(.seq, .{.batch}),
         };
 
-        return .{ self.out_proj.forward(attn).reuseBuffer(x), new_kv_cache.reuseBuffer(kv_cache) };
+        if (self.gate_proj) |gate_proj| {
+            const gate = gate_proj.forward(x_qkv).sigmoid().splitAxis(.d, .{ .h = self.num_heads });
+            attn = attn.mul(gate.insertAxes(.last, .{.hd}).broad(attn.shape())).reuseBuffer(attn);
+        }
+
+        const merged = attn.merge(.{ .d = .{ .h, .hd } });
+
+        return .{ self.out_proj.forward(merged).reuseBuffer(x), new_kv_cache.reuseBuffer(kv_cache) };
     }
 
     pub fn unloadBuffers(self: *zml.Bufferized(Attention)) void {
@@ -606,8 +768,9 @@ pub const Attention = struct {
         Linear.unloadBuffers(&self.k_proj);
         Linear.unloadBuffers(&self.v_proj);
         Linear.unloadBuffers(&self.out_proj);
-        RmsNorm.unloadBuffers(&self.q_layernorm);
-        RmsNorm.unloadBuffers(&self.k_layernorm);
+        if (self.gate_proj) |*gate_proj| Linear.unloadBuffers(gate_proj);
+        RmsNorm.unloadBuffers(&self.q_norm);
+        RmsNorm.unloadBuffers(&self.k_norm);
     }
 };
 
@@ -748,6 +911,11 @@ const RmsNorm = struct {
 
     pub fn init(store: zml.io.TensorStore.View, eps: f32, tag: anytype) RmsNorm {
         return .{ .weight = store.createReplicatedTensor("weight", .{tag}), .eps = eps, .tag = zml.Shape.toTag(tag) };
+    }
+
+    pub fn maybeInit(store: zml.io.TensorStore.View, eps: f32, tag: anytype) ?RmsNorm {
+        const weight = store.maybeCreateTensor("weight", .{tag}, .replicated, .{}) orelse return null;
+        return .{ .weight = weight, .eps = eps, .tag = zml.Shape.toTag(tag) };
     }
 
     pub fn unloadBuffers(self: *zml.Bufferized(RmsNorm)) void {

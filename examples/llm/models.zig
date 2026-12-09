@@ -15,6 +15,9 @@ const log = std.log.scoped(.llm);
 
 pub const ModelType = enum {
     lfm2,
+    /// LFM3 text backbone (flat `lfm3` configs and the `text_config` of
+    /// `lfm3_omni` checkpoints) shares the LFM2 runtime.
+    lfm3,
     llama,
     qwen3_5,
     qwen3_5_moe,
@@ -26,6 +29,7 @@ const RawConfig = struct {
 
 pub const LoadedModel = union(ModelType) {
     lfm2: lfm2.LoadedModel,
+    lfm3: lfm2.LoadedModel,
     llama: llama.LoadedModel,
     qwen3_5: qwen3_5.LoadedModel,
     qwen3_5_moe: qwen3_5_moe.LoadedModel,
@@ -46,6 +50,16 @@ pub const LoadedModel = union(ModelType) {
                 @tagName(t),
                 try .init(allocator, io, repo, store, generation),
             ),
+        };
+    }
+
+    /// Model dimensions needed to validate a GLP vector, null when the model
+    /// runtime has no residual hook wired yet.
+    pub fn glpLimits(self: *const LoadedModel) ?zml.glp.Limits {
+        return switch (self.*) {
+            .lfm2 => |*m| m.glpLimits(),
+            .lfm3 => |*m| m.glpLimits(),
+            else => null,
         };
     }
 
@@ -86,14 +100,25 @@ pub const LoadedModel = union(ModelType) {
         backend: zml.attention.Backend,
         meshes: Meshes,
         seqlen: usize,
+        steering: ?*const zml.glp.Vector,
+        capture: ?*zml.glp.capture.Capture,
         progress: *std.Progress.Node,
     ) !CompiledModel {
         const inner: CompiledModel.Inner = switch (self.*) {
-            inline else => |*m, t| @unionInit(
-                CompiledModel.Inner,
-                @tagName(t),
-                try m.compile(allocator, io, platform, backend, meshes, seqlen, progress),
-            ),
+            .lfm2 => |*m| @unionInit(CompiledModel.Inner, "lfm2", try m.compile(allocator, io, platform, backend, meshes, seqlen, steering, capture, progress)),
+            .lfm3 => |*m| @unionInit(CompiledModel.Inner, "lfm3", try m.compile(allocator, io, platform, backend, meshes, seqlen, steering, capture, progress)),
+            .llama => |*m| b: {
+                if (steering != null or capture != null) return error.GlpSteeringUnsupportedModel;
+                break :b @unionInit(CompiledModel.Inner, "llama", try m.compile(allocator, io, platform, backend, meshes, seqlen, progress));
+            },
+            .qwen3_5 => |*m| b: {
+                if (steering != null or capture != null) return error.GlpSteeringUnsupportedModel;
+                break :b @unionInit(CompiledModel.Inner, "qwen3_5", try m.compile(allocator, io, platform, backend, meshes, seqlen, progress));
+            },
+            .qwen3_5_moe => |*m| b: {
+                if (steering != null or capture != null) return error.GlpSteeringUnsupportedModel;
+                break :b @unionInit(CompiledModel.Inner, "qwen3_5_moe", try m.compile(allocator, io, platform, backend, meshes, seqlen, progress));
+            },
         };
         return .{
             .inner = inner,
@@ -105,6 +130,7 @@ pub const LoadedModel = union(ModelType) {
 pub const CompiledModel = struct {
     const Inner = union(ModelType) {
         lfm2: lfm2.inference.CompiledModel,
+        lfm3: lfm2.inference.CompiledModel,
         llama: llama.inference.CompiledModel,
         qwen3_5: qwen3_5.inference.CompiledModel,
         qwen3_5_moe: qwen3_5_moe.inference.CompiledModel,
@@ -142,6 +168,7 @@ pub const CompiledModel = struct {
 
 pub const Buffers = union(ModelType) {
     lfm2: lfm2.Buffers,
+    lfm3: lfm2.Buffers,
     llama: llama.Buffers,
     qwen3_5: qwen3_5.Buffers,
     qwen3_5_moe: qwen3_5_moe.Buffers,
@@ -150,6 +177,7 @@ pub const Buffers = union(ModelType) {
 pub const Session = struct {
     const Inner = union(ModelType) {
         lfm2: lfm2.Session,
+        lfm3: lfm2.Session,
         llama: llama.Session,
         qwen3_5: qwen3_5.Session,
         qwen3_5_moe: qwen3_5_moe.Session,
@@ -197,5 +225,8 @@ pub fn detectModelType(allocator: std.mem.Allocator, io: std.Io, repo: std.Io.Di
     const parsed = try parseConfig(RawConfig, allocator, io, repo);
     defer parsed.deinit();
     if (std.meta.stringToEnum(ModelType, parsed.value.model_type)) |model_type| return model_type;
+    // LFM3 omni banks wrap the text model under `text_config`; its own
+    // `model_type` is `lfm3_omni`.
+    if (std.mem.eql(u8, parsed.value.model_type, "lfm3_omni")) return .lfm3;
     return error.UnknownModelType;
 }
