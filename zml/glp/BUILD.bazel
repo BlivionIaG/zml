@@ -3,10 +3,10 @@ load("@rules_zig//zig:defs.bzl", "zig_library", "zig_test")
 zig_library(
     name = "glp",
     srcs = [
-        "glp.zig",
-        "gguf.zig",
-        "spec.zig",
         "capture.zig",
+        "gguf.zig",
+        "glp.zig",
+        "spec.zig",
     ],
     import_name = "zml/glp",
     main = "glp.zig",
