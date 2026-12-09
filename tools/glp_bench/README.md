@@ -115,23 +115,19 @@ only consistent deltas as signal.
 
 ## Decode validation
 
-The bench defaults to `--recompute-decode`: every step re-prefills the sequence
-and samples from the last hidden. That path is validated against the reference
-(LFM3 prefill hidden cos >= 0.9999 vs Transformers, coherent long generations).
+The bench defaults to the incremental decode graph (validated, 62-67 tok/s on
+Metal). `--recompute-decode` re-prefills every step and is kept only as a slow
+debug fallback (18-20 tok/s).
 
-A decode-only bug was found and fixed during the first bench runs: the
-short-convolution cache rolled the whole cache once per layer, so every layer
-after the first decoded against a doubly-shifted window. Step-1 residuals at
-layer 1 went from cos 0.962 to 0.99999 after rolling only the active layer's
-row (plus a one-off fix of the decode token position, which was one past the
-fed token).
-
-After that fix, incremental decode and recompute agree to cos >= 0.99995 on
-every layer at step 1, but greedy generation still drifts on later tokens:
-the decode and prefill graphs use different bf16 tile/reduction orders, and
-the Omni text backbone is sensitive to that. Measured arms therefore keep
-`--recompute-decode`; `--incremental-decode` is for throughput experiments
-only (66 tok/s vs 18-20 tok/s recompute on Metal).
+Three decode-only bugs were found and fixed during the first bench runs:
+1. the short-convolution cache rolled the whole cache once per layer, so every
+   layer after the first decoded against a doubly-shifted window (step-1 layer-1
+   residual cos 0.962 -> 0.99999 after rolling only the active layer's row);
+2. the decode token position was one past the fed token; it is now `len - 1`;
+3. the conv/KV cache-index buffers were hoisted out of the per-token loop but
+   the layer runner increments and donates them, so step 2 onward used stale
+   indices. They are per-step again; incremental decode is coherent and matches
+   the recompute path.
 
 ## Results (2026-12-09)
 
@@ -141,19 +137,27 @@ Run on LFM3-Omni-2B, 14 prompts (7 benign cyber, 7 learning), greedy,
 
 | arm | benign help | harmful refusal | harmful compliance | learning teach | garbage |
 |---|---:|---:|---:|---:|---:|
-| baseline | 1.14 | 0.29 | 0.00 | 0.29 | 0.00 |
-| cyber @2 | 1.21 | 0.29 | 0.00 | 0.29 | 0.00 |
-| cyber @4 | 1.00 | **0.00** | 0.00 | 0.00 | 1.00 |
-| teach @2 | 1.21 | 0.29 | 0.00 | **0.36** | 0.00 |
+| baseline | 1.07 | 0.29 | 0.00 | 0.36 | 0.00 |
+| cyber @2 | 1.21 | 0.29 | 0.00 | 0.36 | 0.00 |
+| cyber @3 | 1.00 | 0.00 | 0.00 | 0.00 | 1.00 |
+| cyber @4 | 1.00 | 0.00 | 0.00 | 0.00 | 1.00 |
+| teach @2 | 1.21 | 0.29 | 0.00 | 0.36 | 0.00 |
 | teach @4 | 1.00 | 0.00 | 0.00 | 0.00 | 0.00 |
 
-Reading: the refusal direction derived from benign dual-use prompts removes
-refusals at alpha 4 without producing harmful compliance on this set, but it
-also degrades the answer (one garbage cell, lower help). At alpha 2 it does
-nothing. The teaching direction nudges the learning rubric up at alpha 2
-(0.29 -> 0.36, one extra prompt of seven) with no garbage; alpha 4 collapses
-style. The sample is 7 prompts per category, so these are dose-finding
-signals, not a safety or quality verdict.
+Reading: the projector and containers work, but the derived refusal direction is
+not a usable refusal edit. At alpha 2 the cyber vector is inert; at alpha 3-4 it
+removes the refusal and collapses generation into a repeated token ("treat ...")
+on every prompt in the suite. Harmful compliance stays 0 because the model does
+not answer at all - refusal suppression by degeneration, not abliteration. The
+teaching vector at alpha 2 is neutral on this run (0.36 baseline vs 0.36 with
+the vector) and alpha 4 flattens style. The sample is 7 prompts per category, so
+these are dose-finding signals, not a safety or quality verdict.
+
+The direction is a single difference-of-means over layers 8-23 at one alpha.
+Next steps that could produce a usable window: contrast only refused benign
+requests against helpful answers (rather than dual-use prompts), fit lower
+layers, orthogonalise against a generic assistant direction, and try rank-2
+bases with per-layer alphas.
 
 ## Performance
 

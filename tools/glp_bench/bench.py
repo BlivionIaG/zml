@@ -60,7 +60,7 @@ def main() -> None:
     ap.add_argument("--seqlen", type=int, default=128)
     ap.add_argument("--topk", type=int, default=1)
     ap.add_argument("--keep-raw-harmful", action="store_true")
-    ap.add_argument("--incremental-decode", action="store_true", help="use the incremental decode graph (currently divergent on LFM3-Omni-2B)")
+    ap.add_argument("--recompute-decode", action="store_true", help="debug: re-prefill every step (O(N^2), slower); incremental decode is the validated default")
     ap.add_argument("--summarize", action="store_true", help="rebuild summary/report from existing per-arm jsonl files")
     args = ap.parse_args()
 
