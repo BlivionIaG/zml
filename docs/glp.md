@@ -25,8 +25,8 @@ the model's activation dtype.
   rank-k bases, non-finite/zero directions, width/depth mismatches and
   `glp.layer_ids_zero_based` mismatches. `direction.N` applies at layer N;
   `direction.0` at the output of layer 0.
-- `zml/glp/glp.zig`: the `apply` graph and per-session `Runtime` that holds one
-  direction/alpha buffer per steered layer.
+- `zml/glp/glp.zig`: the `apply` graph, shared device `Buffers`, and per-session
+  `Runner` that applies steered layers between decoder-layer kernels.
 - `zml/glp/capture.zig`: `ZMLH` last-token residual captures used to derive
   vectors.
 - `examples/glp`: `inspect`, `derive` and `smoke` tooling.

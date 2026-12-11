@@ -35,7 +35,7 @@ pub const Capture = struct {
     /// Read `row` of `hidden` (`{ .batch = 1, .seq, .d }`) into this capture's
     /// slot for `layer_index`. A failed host read disables the capture instead
     /// of aborting generation.
-    pub fn recordLayer(self: *Capture, allocator: std.mem.Allocator, io: std.Io, layer_index: usize, hidden: zml.Buffer, row: usize) void {
+    pub fn recordLayer(self: *Capture, io: std.Io, layer_index: usize, hidden: zml.Buffer, row: usize) void {
         if (self.disabled) return;
         const shape = hidden.shape();
         const width: usize = @intCast(shape.dim(.d));
@@ -45,12 +45,12 @@ pub const Capture = struct {
             self.disabled = true;
             return;
         }
-        const slice = hidden.toSliceAlloc(allocator, io) catch |e| {
+        const slice = hidden.toSliceAlloc(self.allocator, io) catch |e| {
             std.log.warn("glp capture: {s}", .{@errorName(e)});
             self.disabled = true;
             return;
         };
-        defer slice.free(allocator);
+        defer slice.free(self.allocator);
 
         const offset = row * width * element_size;
         if (slice.bytes.len < offset + width * element_size) {
@@ -90,7 +90,10 @@ pub const Capture = struct {
         if (std.mem.readInt(u32, bytes[magic.len..][0..4], .little) != version) return error.BadVersion;
         const num_layers: usize = @intCast(std.mem.readInt(u32, bytes[magic.len + 4 ..][0..4], .little));
         const width: usize = @intCast(std.mem.readInt(u32, bytes[magic.len + 8 ..][0..4], .little));
-        if (bytes.len < header_size + num_layers * width * 4) return error.Truncated;
+        const elem_count = std.math.mul(usize, num_layers, width) catch return error.Truncated;
+        const payload_bytes = std.math.mul(usize, elem_count, 4) catch return error.Truncated;
+        const total_bytes = std.math.add(usize, header_size, payload_bytes) catch return error.Truncated;
+        if (bytes.len < total_bytes) return error.Truncated;
         const capture = try init(allocator, num_layers, width);
         for (capture.rows, 0..) |*value, i| {
             value.* = @bitCast(std.mem.readInt(u32, bytes[header_size + i * 4 ..][0..4], .little));

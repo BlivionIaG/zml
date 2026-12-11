@@ -74,7 +74,7 @@ pub const CompiledModel = struct {
     prefill: KernelExe,
     decode: KernelExe,
     params: CompilationParameters,
-    steering: ?*const zml.glp.Vector,
+    glp_buffers: ?zml.glp.Buffers,
     capture: ?*zml.glp.capture.Capture,
 
     pub fn init(
@@ -90,17 +90,23 @@ pub const CompiledModel = struct {
         const prefill = try compileKernel(allocator, io, platform, mdl, opts, opts.seqlen, .prefill, progress);
         errdefer prefill.deinit();
         const decode = try compileKernel(allocator, io, platform, mdl, opts, 1, .decode, progress);
+        errdefer decode.deinit();
+        const glp_buffers = if (opts.steering) |vector|
+            try zml.glp.Buffers.init(allocator, io, platform, vector, mdl.layers.len)
+        else
+            null;
         return .{
             .loaded_model = loaded_model,
             .prefill = prefill,
             .decode = decode,
             .params = opts,
-            .steering = opts.steering,
+            .glp_buffers = glp_buffers,
             .capture = capture,
         };
     }
 
     pub fn deinit(self: *CompiledModel) void {
+        if (self.glp_buffers) |*b| b.deinit();
         self.prefill.deinit();
         self.decode.deinit();
     }
@@ -172,12 +178,11 @@ pub const KernelRunner = struct {
 };
 
 pub fn run(
-    allocator: std.mem.Allocator,
     runner: *KernelRunner,
     args: Args,
     conv_cache_index_buffer: *zml.Buffer,
     kv_cache_index_buffer: *zml.Buffer,
-    glp: ?*zml.glp.Runtime,
+    glp: ?*zml.glp.Runner,
     capture: ?*zml.glp.capture.Capture,
 ) void {
     var hidden_buffer: zml.Buffer = undefined;
@@ -222,7 +227,7 @@ pub fn run(
             },
         }, .{});
         if (glp) |steering| steering.projectLayer(args.io, layer_index, &hidden_buffer);
-        if (capture_row) |row| capture.?.recordLayer(allocator, args.io, layer_index, hidden_buffer, row);
+        if (capture_row) |row| capture.?.recordLayer(args.io, layer_index, hidden_buffer, row);
     }
     if (capture_row != null) {
         if (!capture.?.disabled) capture.?.complete = true;

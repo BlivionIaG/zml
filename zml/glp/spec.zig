@@ -141,7 +141,7 @@ fn parseScaledList(allocator: std.mem.Allocator, text: []const u8, rank: usize) 
 const DirectionRef = struct {
     layer: u32,
     j: u32,
-    values: []f32,
+    info: gguf.TensorInfo,
 };
 
 fn directionName(name: []const u8) Error!DirectionRef {
@@ -159,23 +159,23 @@ fn directionName(name: []const u8) Error!DirectionRef {
     } else {
         j = 0;
     }
-    return .{ .layer = layer_id, .j = j, .values = undefined };
+    return .{ .layer = layer_id, .j = j, .info = undefined };
 }
 
 /// Parse and validate a GLP vector from GGUF bytes.
 ///
-/// The bytes are copied: the returned vector owns its storage and can outlive
-/// the caller's buffer.
+/// The returned vector owns its parsed direction arrays and metadata and can
+/// outlive the caller's byte buffer.
 pub fn parse(parent_allocator: std.mem.Allocator, bytes: []const u8, limits: Limits) Error!Vector {
-    var arena: std.heap.ArenaAllocator = .init(parent_allocator);
-    errdefer arena.deinit();
-    const allocator = arena.allocator();
-
-    const owned = allocator.dupe(u8, bytes) catch return error.OutOfMemory;
-    const file = gguf.parse(allocator, owned) catch |e| return switch (e) {
+    const file = gguf.parse(parent_allocator, bytes) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.MalformedContainer,
     };
+    defer file.deinit(parent_allocator);
+
+    var arena: std.heap.ArenaAllocator = .init(parent_allocator);
+    errdefer arena.deinit();
+    const allocator = arena.allocator();
 
     // Reader rule 1: absence of `glp.mode` means `add`, which this reader
     // deliberately does not implement (project only, fail closed).
@@ -189,10 +189,10 @@ pub fn parse(parent_allocator: std.mem.Allocator, bytes: []const u8, limits: Lim
     if (spec_version == 0 or spec_version > max_spec_version) return error.UnsupportedSpecVersion;
 
     var diagnostics: Diagnostics = .{};
-    const derived_at = file.metadataString(derived_at_key);
-    if (derived_at) |site| {
+    const derived_at: ?[]const u8 = if (file.metadataString(derived_at_key)) |site| b: {
         diagnostics.transferred = !std.mem.eql(u8, site, hook_point);
-    }
+        break :b allocator.dupe(u8, site) catch return error.OutOfMemory;
+    } else null;
 
     const rank_u64 = if (file.find(rank_key) != null)
         file.metadataUInt(rank_key) orelse return error.RankMismatch
@@ -207,27 +207,21 @@ pub fn parse(parent_allocator: std.mem.Allocator, bytes: []const u8, limits: Lim
     // files carry only directions today, and an unknown extra tensor cannot
     // change the apply.
     var refs: std.ArrayList(DirectionRef) = .empty;
-    defer refs.deinit(allocator);
+    defer refs.deinit(parent_allocator);
     for (file.tensors) |info| {
         if (!std.mem.startsWith(u8, info.name, "direction.")) continue;
         var ref = directionName(info.name) catch return error.BadDirectionName;
         if (info.n_dims != 1) return error.BadDirectionShape;
-        const width: usize = @intCast(info.dims[0]);
-        if (width == 0) return error.BadDirectionShape;
+        const tensor_width: usize = @intCast(info.dims[0]);
+        if (tensor_width == 0) return error.BadDirectionShape;
         if (limits.hidden_size) |hidden| {
-            if (width != hidden) return error.WidthMismatch;
+            if (tensor_width != hidden) return error.WidthMismatch;
         }
         if (limits.num_layers) |num| {
             if (ref.layer >= num) return error.LayerOutOfRange;
         }
-        ref.values = file.tensorF32(allocator, info) catch return error.OutOfMemory;
-        for (ref.values) |v| {
-            if (!std.math.isFinite(v)) return error.NonFiniteDirection;
-        }
-        var any = false;
-        for (ref.values) |v| any = any or v != 0;
-        if (!any) return error.ZeroDirection;
-        refs.append(allocator, ref) catch return error.OutOfMemory;
+        ref.info = info;
+        refs.append(parent_allocator, ref) catch return error.OutOfMemory;
     }
     if (refs.items.len == 0) return error.NoDirections;
 
@@ -254,11 +248,22 @@ pub fn parse(parent_allocator: std.mem.Allocator, bytes: []const u8, limits: Lim
             if (refs.items[i + count].j != count) return error.PartialSubspace;
         }
         if (count != rank) return error.RankMismatch;
-        const layer_values = allocator.alloc(f32, count * refs.items[i].values.len) catch return error.OutOfMemory;
         for (0..count) |j| {
-            const src = refs.items[i + j].values;
-            if (width == 0) width = src.len else if (src.len != width) return error.InconsistentWidth;
-            @memcpy(layer_values[j * width ..][0..width], src);
+            const tensor_width: usize = @intCast(refs.items[i + j].info.dims[0]);
+            if (width == 0) width = tensor_width else if (tensor_width != width) return error.InconsistentWidth;
+        }
+        const layer_values = allocator.alloc(f32, count * width) catch return error.OutOfMemory;
+        for (0..count) |j| {
+            const raw = file.tensorData(refs.items[i + j].info);
+            const dst = layer_values[j * width ..][0..width];
+            var any = false;
+            for (dst, 0..) |*v, k| {
+                const val: f32 = @bitCast(std.mem.readInt(u32, raw[4 * k ..][0..4], .little));
+                if (!std.math.isFinite(val)) return error.NonFiniteDirection;
+                any = any or val != 0;
+                v.* = val;
+            }
+            if (!any) return error.ZeroDirection;
         }
         layers[li] = .{ .index = layer_id, .directions = layer_values };
         li += 1;
@@ -300,12 +305,12 @@ pub fn parse(parent_allocator: std.mem.Allocator, bytes: []const u8, limits: Lim
     if (file.find(layer_ids_key) != null) {
         const text = file.metadataString(layer_ids_key) orelse return error.BadLayerIds;
         var declared = std.ArrayList(u32).empty;
-        defer declared.deinit(allocator);
+        defer declared.deinit(parent_allocator);
         var it = std.mem.splitScalar(u8, text, ',');
         while (it.next()) |part| {
             const trimmed = std.mem.trim(u8, part, " \t");
             if (trimmed.len == 0) continue;
-            declared.append(allocator, std.fmt.parseInt(u32, trimmed, 10) catch return error.BadLayerIds) catch return error.OutOfMemory;
+            declared.append(parent_allocator, std.fmt.parseInt(u32, trimmed, 10) catch return error.BadLayerIds) catch return error.OutOfMemory;
         }
         std.mem.sort(u32, declared.items, {}, std.sort.asc(u32));
         if (declared.items.len != layers.len) return error.LayerIdsMismatch;
@@ -333,7 +338,7 @@ pub fn parse(parent_allocator: std.mem.Allocator, bytes: []const u8, limits: Lim
         .alpha_default = alpha_default,
         .dir_scales = dir_scales,
         .spec_version = spec_version,
-        .mode = mode,
+        .mode = "project",
         .derived_at = derived_at,
         .diagnostics = diagnostics,
     };
@@ -397,10 +402,15 @@ pub fn write(allocator: std.mem.Allocator, opts: WriteOptions) ![]u8 {
     const spec_version: u32 = if (needs_v2) 2 else 1;
 
     var tensors: std.ArrayList(gguf.WriteTensor) = .empty;
-    defer tensors.deinit(allocator);
+    defer {
+        for (tensors.items) |t| allocator.free(t.name);
+        tensors.deinit(allocator);
+    }
     var layer_ids: std.ArrayList(u8) = .empty;
     defer layer_ids.deinit(allocator);
 
+    const shape = [_]u64{opts.width};
+    var id_buf: [16]u8 = undefined;
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     for (opts.layers) |l| {
         std.debug.assert(l.directions.len == opts.rank * opts.width);
@@ -412,14 +422,12 @@ pub fn write(allocator: std.mem.Allocator, opts: WriteOptions) ![]u8 {
             else
                 try std.fmt.allocPrint(allocator, "direction.{d}.{d}", .{ l.index, j });
             errdefer allocator.free(name);
-            try tensors.append(allocator, .{ .name = name, .shape = &.{opts.width}, .data = bytes });
+            try tensors.append(allocator, .{ .name = name, .shape = &shape, .data = bytes });
         }
         if (layer_ids.items.len != 0) try layer_ids.append(allocator, ',');
-        const id_text = try std.fmt.allocPrint(allocator, "{d}", .{l.index});
-        defer allocator.free(id_text);
+        const id_text = try std.fmt.bufPrint(&id_buf, "{d}", .{l.index});
         try layer_ids.appendSlice(allocator, id_text);
     }
-    defer for (tensors.items) |t| allocator.free(t.name);
 
     var digest: [32]u8 = undefined;
     hasher.final(&digest);
@@ -427,30 +435,25 @@ pub fn write(allocator: std.mem.Allocator, opts: WriteOptions) ![]u8 {
 
     var kvs: std.ArrayList(gguf.KV) = .empty;
     defer kvs.deinit(allocator);
-    const push = struct {
-        fn f(list: *std.ArrayList(gguf.KV), allocator_: std.mem.Allocator, key: []const u8, value: gguf.Value) !void {
-            try list.append(allocator_, .{ .key = key, .value = value });
-        }
-    }.f;
 
-    try push(&kvs, allocator, "general.alignment", .{ .u32 = gguf.default_alignment });
-    try push(&kvs, allocator, mode_key, .{ .string = "project" });
-    try push(&kvs, allocator, spec_version_key, .{ .u32 = spec_version });
-    try push(&kvs, allocator, hook_point_key, .{ .string = opts.hook });
-    try push(&kvs, allocator, alpha_default_key, .{ .f32 = opts.alpha_default });
-    try push(&kvs, allocator, rank_key, .{ .u32 = opts.rank });
-    if (opts.rank > 1) try push(&kvs, allocator, orthonormal_key, .{ .boolean = true });
-    try push(&kvs, allocator, layer_ids_key, .{ .string = layer_ids.items });
-    try push(&kvs, allocator, content_sha256_key, .{ .string = &hex });
-    if (opts.derived_at) |v| try push(&kvs, allocator, derived_at_key, .{ .string = v });
-    if (opts.created) |v| try push(&kvs, allocator, "glp.created", .{ .string = v });
-    if (opts.method) |v| try push(&kvs, allocator, "glp.method", .{ .string = v });
-    if (opts.contrast) |v| try push(&kvs, allocator, "glp.contrast", .{ .string = v });
-    if (opts.base_model.name) |v| try push(&kvs, allocator, "general.base_model.0.name", .{ .string = v });
-    if (opts.base_model.organization) |v| try push(&kvs, allocator, "general.base_model.0.organization", .{ .string = v });
-    if (opts.base_model.version) |v| try push(&kvs, allocator, "general.base_model.0.version", .{ .string = v });
-    if (opts.base_model.repo_url) |v| try push(&kvs, allocator, "general.base_model.0.repo_url", .{ .string = v });
-    try push(&kvs, allocator, "general.description", .{ .string = "GLP projective steering vector" });
+    try kvs.append(allocator, .{ .key = "general.alignment", .value = .{ .u32 = gguf.default_alignment } });
+    try kvs.append(allocator, .{ .key = mode_key, .value = .{ .string = "project" } });
+    try kvs.append(allocator, .{ .key = spec_version_key, .value = .{ .u32 = spec_version } });
+    try kvs.append(allocator, .{ .key = hook_point_key, .value = .{ .string = opts.hook } });
+    try kvs.append(allocator, .{ .key = alpha_default_key, .value = .{ .f32 = opts.alpha_default } });
+    try kvs.append(allocator, .{ .key = rank_key, .value = .{ .u32 = opts.rank } });
+    if (opts.rank > 1) try kvs.append(allocator, .{ .key = orthonormal_key, .value = .{ .boolean = true } });
+    try kvs.append(allocator, .{ .key = layer_ids_key, .value = .{ .string = layer_ids.items } });
+    try kvs.append(allocator, .{ .key = content_sha256_key, .value = .{ .string = &hex } });
+    if (opts.derived_at) |v| try kvs.append(allocator, .{ .key = derived_at_key, .value = .{ .string = v } });
+    if (opts.created) |v| try kvs.append(allocator, .{ .key = "glp.created", .value = .{ .string = v } });
+    if (opts.method) |v| try kvs.append(allocator, .{ .key = "glp.method", .value = .{ .string = v } });
+    if (opts.contrast) |v| try kvs.append(allocator, .{ .key = "glp.contrast", .value = .{ .string = v } });
+    if (opts.base_model.name) |v| try kvs.append(allocator, .{ .key = "general.base_model.0.name", .value = .{ .string = v } });
+    if (opts.base_model.organization) |v| try kvs.append(allocator, .{ .key = "general.base_model.0.organization", .value = .{ .string = v } });
+    if (opts.base_model.version) |v| try kvs.append(allocator, .{ .key = "general.base_model.0.version", .value = .{ .string = v } });
+    if (opts.base_model.repo_url) |v| try kvs.append(allocator, .{ .key = "general.base_model.0.repo_url", .value = .{ .string = v } });
+    try kvs.append(allocator, .{ .key = "general.description", .value = .{ .string = "GLP projective steering vector" } });
 
     return gguf.write(allocator, kvs.items, tensors.items, gguf.default_alignment);
 }
