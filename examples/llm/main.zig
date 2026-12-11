@@ -81,6 +81,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const args = stdx.flags.parse(init.minimal.args, Args);
+    if (args.prompts_file != null and args.dump_hidden != null) return error.BatchCaptureUnsupported;
 
     //
     // Virtual File Systems
@@ -207,7 +208,6 @@ pub fn main(init: std.process.Init) !void {
     progress.end();
 
     if (args.prompts_file) |prompts_path| {
-        if (args.dump_hidden != null) return error.BatchCaptureUnsupported;
         try runBatch(
             allocator,
             io,
@@ -281,7 +281,9 @@ fn readPrompts(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![][]
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0 or line[0] == '#') continue;
-        try prompts.append(allocator, try allocator.dupe(u8, line));
+        const copy = try allocator.dupe(u8, line);
+        errdefer allocator.free(copy);
+        try prompts.append(allocator, copy);
     }
     return prompts.toOwnedSlice(allocator);
 }
@@ -291,34 +293,28 @@ fn freePrompts(allocator: std.mem.Allocator, prompts: [][]const u8) void {
     allocator.free(prompts);
 }
 
-fn stripAnsiAlloc(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
+fn writeJsonString(writer: *std.Io.Writer, value: []const u8, strip_ansi: bool) !void {
+    try writer.writeAll("\"");
     var i: usize = 0;
-    while (i < input.len) {
-        if (input[i] == 0x1b and i + 1 < input.len and input[i + 1] == '[') {
+    while (i < value.len) {
+        if (strip_ansi and value[i] == 0x1b and i + 1 < value.len and value[i + 1] == '[') {
             var j = i + 2;
-            while (j < input.len and input[j] != 'm') j += 1;
-            i = if (j < input.len) j + 1 else input.len;
+            while (j < value.len and value[j] != 'm') j += 1;
+            i = if (j < value.len) j + 1 else value.len;
             continue;
         }
-        try out.append(allocator, input[i]);
+        const byte = value[i];
+        switch (byte) {
+            '"' => try writer.writeAll("\\\""),
+            '\\' => try writer.writeAll("\\\\"),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            0...8, 11, 12, 14...31 => try writer.print("\\u{x:0>4}", .{byte}),
+            else => try writer.writeByte(byte),
+        }
         i += 1;
     }
-    return out.toOwnedSlice(allocator);
-}
-
-fn writeJsonString(writer: *std.Io.Writer, value: []const u8) !void {
-    try writer.writeAll("\"");
-    for (value) |byte| switch (byte) {
-        '"' => try writer.writeAll("\\\""),
-        '\\' => try writer.writeAll("\\\\"),
-        '\n' => try writer.writeAll("\\n"),
-        '\r' => try writer.writeAll("\\r"),
-        '\t' => try writer.writeAll("\\t"),
-        0...8, 11, 12, 14...31 => try writer.print("\\u{x:0>4}", .{byte}),
-        else => try writer.writeByte(byte),
-    };
     try writer.writeAll("\"");
 }
 
@@ -352,15 +348,13 @@ fn runBatch(
         defer generated.deinit();
 
         const result = try llm_chat.runOnceTo(prompt, prefill, &generated.writer, false, true);
-        const text = try stripAnsiAlloc(allocator, generated.written());
-        defer allocator.free(text);
 
         try jsonl.writer.writeAll("{\"prompt\":");
-        try writeJsonString(&jsonl.writer, prompt);
+        try writeJsonString(&jsonl.writer, prompt, false);
         try jsonl.writer.writeAll(",\"prefill\":");
-        try writeJsonString(&jsonl.writer, prefill);
+        try writeJsonString(&jsonl.writer, prefill, false);
         try jsonl.writer.writeAll(",\"output\":");
-        try writeJsonString(&jsonl.writer, text);
+        try writeJsonString(&jsonl.writer, generated.written(), true);
         try jsonl.writer.print(",\"generated_tokens\":{d},\"decode_ms\":{d:.1}}}\n", .{
             result.generated_tokens,
             @as(f64, @floatFromInt(result.decode_ns)) / 1e6,
