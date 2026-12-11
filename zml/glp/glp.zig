@@ -6,8 +6,8 @@
 //! the file can be re-used at different doses without re-quantising anything.
 //!
 //! A vector is loaded with `spec.parse`, validated against the model's hidden
-//! size and depth, and applied by `Runtime`, which runs one compiled graph
-//! between the existing per-layer kernels.
+//! size and depth, uploaded once via `Buffers`, and applied per session by
+//! `Runner`, which runs one compiled graph between the existing per-layer kernels.
 
 const std = @import("std");
 
@@ -19,10 +19,7 @@ pub const gguf = @import("gguf.zig");
 pub const spec = @import("spec.zig");
 pub const capture = @import("capture.zig");
 pub const Vector = spec.Vector;
-pub const Layer = spec.Layer;
 pub const Limits = spec.Limits;
-pub const WriteOptions = spec.WriteOptions;
-pub const BaseModel = spec.BaseModel;
 
 pub const Apply = struct {
     hidden: Tensor,
@@ -57,13 +54,18 @@ pub fn apply(input: Apply) ApplyResult {
 pub const LayerSteering = struct {
     direction_buffer: Buffer,
     alpha_buffer: Buffer,
+
+    fn deinit(self: *LayerSteering) void {
+        self.direction_buffer.deinit();
+        self.alpha_buffer.deinit();
+    }
 };
 
 fn prepareLayer(
     io: std.Io,
     platform: *const zml.Platform,
     vector: *const Vector,
-    layer: *const Layer,
+    layer: *const spec.Layer,
 ) !LayerSteering {
     var alpha_storage: [255]f32 = undefined;
     const alphas = alpha_storage[0..vector.rank];
@@ -83,11 +85,9 @@ fn prepareLayer(
     };
 }
 
-/// Per-session steering state: one device buffer per steered layer plus the
-/// runner that applies them between decoder-layer kernels.
-pub const Runtime = struct {
+/// Device-resident direction and alpha buffers uploaded once per compiled model.
+pub const Buffers = struct {
     allocator: std.mem.Allocator,
-    runner: zml.FnExe(apply).Runner(.{}),
     layers: []LayerSteering,
     /// Dense layer index -> entry in `layers`, null when the vector does not
     /// steer that layer.
@@ -97,10 +97,9 @@ pub const Runtime = struct {
         allocator: std.mem.Allocator,
         io: std.Io,
         platform: *const zml.Platform,
-        exe: *const zml.FnExe(apply),
         vector: *const Vector,
         num_layers: usize,
-    ) !Runtime {
+    ) !Buffers {
         const lookup = try allocator.alloc(?usize, num_layers);
         errdefer allocator.free(lookup);
         @memset(lookup, null);
@@ -108,10 +107,7 @@ pub const Runtime = struct {
         const layers = try allocator.alloc(LayerSteering, vector.layers.len);
         var count: usize = 0;
         errdefer {
-            for (layers[0..count]) |*prepared| {
-                prepared.direction_buffer.deinit();
-                prepared.alpha_buffer.deinit();
-            }
+            for (layers[0..count]) |*prepared| prepared.deinit();
             allocator.free(layers);
         }
         for (vector.layers) |*layer| {
@@ -120,26 +116,40 @@ pub const Runtime = struct {
             count += 1;
         }
 
-        var runner = try exe.runner(allocator);
-        errdefer runner.deinit(allocator);
-
-        return .{ .allocator = allocator, .runner = runner, .layers = layers, .lookup = lookup };
+        return .{ .allocator = allocator, .layers = layers, .lookup = lookup };
     }
 
-    pub fn deinit(self: *Runtime) void {
-        self.runner.deinit(self.allocator);
-        for (self.layers) |*layer| {
-            layer.direction_buffer.deinit();
-            layer.alpha_buffer.deinit();
-        }
+    pub fn deinit(self: *Buffers) void {
+        for (self.layers) |*layer| layer.deinit();
         self.allocator.free(self.layers);
         self.allocator.free(self.lookup);
     }
+};
+
+/// Per-session steering runner referencing shared `Buffers`.
+pub const Runner = struct {
+    buffers: *const Buffers,
+    runner: zml.FnExe(apply).Runner(.{}),
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        exe: *const zml.FnExe(apply),
+        buffers: *const Buffers,
+    ) !Runner {
+        return .{
+            .buffers = buffers,
+            .runner = try exe.runner(allocator),
+        };
+    }
+
+    pub fn deinit(self: *Runner, allocator: std.mem.Allocator) void {
+        self.runner.deinit(allocator);
+    }
 
     /// Projects `hidden` in place at `layer_index`, no-op when unsteered.
-    pub fn projectLayer(self: *Runtime, io: std.Io, layer_index: usize, hidden: *Buffer) void {
-        const entry = self.lookup[layer_index] orelse return;
-        const layer = &self.layers[entry];
+    pub fn projectLayer(self: *Runner, io: std.Io, layer_index: usize, hidden: *Buffer) void {
+        const entry = self.buffers.lookup[layer_index] orelse return;
+        const layer = &self.buffers.layers[entry];
         self.runner.run(io, .{
             .inputs = .{
                 .hidden = hidden.*,

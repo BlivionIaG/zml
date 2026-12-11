@@ -189,11 +189,9 @@ fn derive(allocator: std.mem.Allocator, io: std.Io, args: anytype) !void {
     defer allocator.free(selected);
 
     var layers: std.ArrayList(glp.spec.Layer) = .empty;
-    defer layers.deinit(allocator);
-    var directions: std.ArrayList([]f32) = .empty;
     defer {
-        for (directions.items) |d| allocator.free(d);
-        directions.deinit(allocator);
+        for (layers.items) |l| allocator.free(l.directions);
+        layers.deinit(allocator);
     }
 
     for (0..pair.num_layers) |layer_index| {
@@ -213,7 +211,6 @@ fn derive(allocator: std.mem.Allocator, io: std.Io, args: anytype) !void {
             continue;
         }
         for (direction) |*value| value.* = @floatCast(@as(f64, value.*) / norm);
-        try directions.append(allocator, direction);
         try layers.append(allocator, .{ .index = @intCast(layer_index), .directions = direction });
     }
     if (layers.items.len == 0) return error.NoDirections;
@@ -247,21 +244,20 @@ fn smoke(allocator: std.mem.Allocator, io: std.Io, args: anytype) !void {
     defer allocator.free(selected);
 
     var layers: std.ArrayList(glp.spec.Layer) = .empty;
-    defer layers.deinit(allocator);
-    var directions: std.ArrayList([]f32) = .empty;
     defer {
-        for (directions.items) |d| allocator.free(d);
-        directions.deinit(allocator);
+        for (layers.items) |l| allocator.free(l.directions);
+        layers.deinit(allocator);
     }
 
     for (0..24) |layer_index| {
         if (!selected[layer_index]) continue;
         const values = try allocator.alloc(f32, args.rank * args.width);
+        errdefer allocator.free(values);
         @memset(values, 0);
         for (0..args.rank) |j| values[j * args.width + j] = 1.0;
-        try directions.append(allocator, values);
         try layers.append(allocator, .{ .index = @intCast(layer_index), .directions = values });
     }
+    if (layers.items.len == 0) return error.NoDirections;
     const bytes = try glp.spec.write(allocator, .{
         .layers = layers.items,
         .rank = args.rank,
@@ -279,6 +275,7 @@ fn smoke(allocator: std.mem.Allocator, io: std.Io, args: anytype) !void {
 /// otherwise a comma list of `N` or `A-B` ranges.
 fn parseLayers(allocator: std.mem.Allocator, text: ?[]const u8, num_layers: usize) ![]bool {
     const selected = try allocator.alloc(bool, num_layers);
+    errdefer allocator.free(selected);
     @memset(selected, text == null);
     if (text == null and num_layers > 0) selected[0] = false;
     const spec_text = text orelse return selected;

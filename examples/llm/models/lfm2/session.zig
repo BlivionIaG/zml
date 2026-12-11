@@ -12,9 +12,8 @@ pub const Session = struct {
     compiled_model: *inference.CompiledModel,
     prefill: inference.KernelRunner,
     decode: inference.KernelRunner,
-    prefill_glp: ?zml.glp.Runtime,
-    decode_glp: ?zml.glp.Runtime,
-    capture: ?*zml.glp.capture.Capture,
+    prefill_glp: ?zml.glp.Runner,
+    decode_glp: ?zml.glp.Runner,
     config: model.Config,
     seqlen: u32,
     cache_buffers: zml.Bufferized(model.Cache),
@@ -46,25 +45,19 @@ pub const Session = struct {
         errdefer decode.deinit(allocator);
 
         const config = compiled_model.loaded_model.parsed_config.value();
-        var prefill_glp: ?zml.glp.Runtime = null;
-        errdefer if (prefill_glp) |*glp| glp.deinit();
-        var decode_glp: ?zml.glp.Runtime = null;
-        if (compiled_model.steering) |vector| {
-            prefill_glp = try zml.glp.Runtime.init(
+        var prefill_glp: ?zml.glp.Runner = null;
+        errdefer if (prefill_glp) |*glp| glp.deinit(allocator);
+        var decode_glp: ?zml.glp.Runner = null;
+        if (compiled_model.glp_buffers) |*glp_buffers| {
+            prefill_glp = try zml.glp.Runner.init(
                 allocator,
-                io,
-                platform,
                 &compiled_model.prefill.glp.?,
-                vector,
-                config.num_hidden_layers,
+                glp_buffers,
             );
-            decode_glp = try zml.glp.Runtime.init(
+            decode_glp = try zml.glp.Runner.init(
                 allocator,
-                io,
-                platform,
                 &compiled_model.decode.glp.?,
-                vector,
-                config.num_hidden_layers,
+                glp_buffers,
             );
         }
 
@@ -77,7 +70,6 @@ pub const Session = struct {
             .decode = decode,
             .prefill_glp = prefill_glp,
             .decode_glp = decode_glp,
-            .capture = compiled_model.capture,
             .tokenizer = tokenizer,
             .config = config,
             .seqlen = compiled_model.params.seqlen,
@@ -92,8 +84,8 @@ pub const Session = struct {
     pub fn deinit(self: *Session) void {
         self.prefill.deinit(self.allocator);
         self.decode.deinit(self.allocator);
-        if (self.prefill_glp) |*glp| glp.deinit();
-        if (self.decode_glp) |*glp| glp.deinit();
+        if (self.prefill_glp) |*glp| glp.deinit(self.allocator);
+        if (self.decode_glp) |*glp| glp.deinit(self.allocator);
         model.Cache.unloadBuffers(&self.cache_buffers);
         zml.Tensor.Rng.deinitBuffer(&self.rng_buf);
         self.generated_token_slice.free(self.allocator);
@@ -132,6 +124,7 @@ pub const Session = struct {
         const im_end = self.tokenizer.tokenId("<|im_end|>") orelse return error.NoSuchToken;
 
         var tokens: std.ArrayList(u32) = try .initCapacity(allocator, prompt.len);
+        errdefer tokens.deinit(allocator);
         const newline_tokens = try encoder.encodeAlloc(allocator, "\n");
         defer allocator.free(newline_tokens);
         if (is_first_turn) {
@@ -206,7 +199,7 @@ pub const Session = struct {
         defer kv_cache_index_buffer.deinit();
 
         var next_token_buf: zml.Buffer = undefined;
-        inference.run(self.allocator, &self.prefill, .{
+        inference.run(&self.prefill, .{
             .io = self.io,
             .tokens_buf = &tokens_buf,
             .next_token_buf = &next_token_buf,
@@ -215,7 +208,7 @@ pub const Session = struct {
             .rng_buf = &self.rng_buf,
             .cache_buffers = &self.cache_buffers,
             .attention_metadata_buffers = attention_metadata_buffers,
-        }, &conv_cache_index_buffer, &kv_cache_index_buffer, if (self.prefill_glp) |*glp| glp else null, self.capture);
+        }, &conv_cache_index_buffer, &kv_cache_index_buffer, if (self.prefill_glp) |*glp| glp else null, self.compiled_model.capture);
 
         defer next_token_buf.deinit();
         try next_token_buf.toSlice(self.io, self.generated_token_slice);
@@ -271,7 +264,7 @@ pub const Session = struct {
             var kv_cache_index_buffer: zml.Buffer = try .scalar(self.io, self.platform, 0, .u32);
             defer kv_cache_index_buffer.deinit();
 
-            inference.run(self.allocator, &self.decode, .{
+            inference.run(&self.decode, .{
                 .io = self.io,
                 .tokens_buf = &current_token_buffer,
                 .next_token_buf = &current_token_buffer,

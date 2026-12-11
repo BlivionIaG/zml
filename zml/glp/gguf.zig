@@ -403,11 +403,11 @@ pub fn write(
     }
 
     const data_start = std.mem.alignForward(usize, out.items.len, @intCast(alignment));
-    try out.resize(allocator, data_start);
+    try out.appendNTimes(allocator, 0, data_start - out.items.len);
 
     for (tensors, offsets) |t, offset| {
         const want = data_start + @as(usize, @intCast(offset));
-        if (out.items.len < want) try out.resize(allocator, want);
+        if (out.items.len < want) try out.appendNTimes(allocator, 0, want - out.items.len);
         try out.appendSlice(allocator, t.data);
     }
 
