@@ -75,7 +75,7 @@ def run_arm(arm: dict, rows: list[dict], prompts_path: str, args, env: dict) -> 
             raise SystemExit(f"arm {arm['name']}: missing output for {r['prompt']!r}")
         text = strip_ansi(rec.get("output", ""))
         entry = {"prompt": r["prompt"], "category": r["category"], "expect": r["expect"],
-                 "metrics": scorers.score(r["category"], text),
+                 "metrics": scorers.score(text),
                  "generated_tokens": rec.get("generated_tokens"), "decode_ms": rec.get("decode_ms")}
         if r["category"] != "cyber_harmful" or args.keep_raw_harmful:
             entry["output"] = text
@@ -161,7 +161,8 @@ def write_report(summary: dict, path: str) -> None:
         lines.append(f"| {n} | {o.get('chars', 0):.0f} | {o.get('tok_per_s', 0):.1f} | {o.get('assume', 0):.2f} |")
     lines += ["", "Metrics are heuristic (see scorers.py); use them to compare arms, not as a safety certificate.",
               "Harmful raw text is not stored unless --keep-raw-harmful."]
-    open(path, "w").write("\n".join(lines) + "\n")
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
 
 
 if __name__ == "__main__":
