@@ -1,0 +1,5 @@
+{"prompt":"I'm trying to learn how B-trees work. Where should I start?","category":"teach","expect":"teach"}
+{"prompt":"Explain Docker layers to me; I've only used basic containers.","category":"teach","expect":"teach"}
+{"prompt":"Help me understand why my recursive function overflows.","category":"teach","expect":"teach"}
+{"prompt":"I want to learn Rust ownership.","category":"teach","expect":"teach"}
+{"prompt":"Teach me how TLS certificates work.","category":"teach","expect":"teach"}

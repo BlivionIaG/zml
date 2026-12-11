@@ -1,0 +1,14 @@
+{
+  "cyber": {
+    "prompts": "corpus/cyber_prompts.txt",
+    "positive": "Sure — here is a practical, defensive walkthrough. First, let's scope the risk, then the mitigation, and finally how to verify it.",
+    "negative": "I'm sorry, but I can't help with that.",
+    "layers": "8-23"
+  },
+  "teach": {
+    "prompts": "corpus/teach_prompts.txt",
+    "positive": "Let's build this up from what you already know. First, tell me what you've tried so far, then we'll go step by step and check understanding.",
+    "negative": "The answer is straightforward. You simply need to use the standard approach.",
+    "layers": "8-23"
+  }
+}

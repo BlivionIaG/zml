@@ -207,7 +207,7 @@ pub const LoadedModel = struct {
     ) !inference.CompiledModel {
         const config = self.parsed_config.value();
         const params = inference.CompilationParameters.init(self.inner, config, @intCast(seqlen), backend, meshes, steering);
-        return inference.CompiledModel.init(allocator, io, @constCast(platform), self, self.inner, params, steering, capture, progress);
+        return inference.CompiledModel.init(allocator, io, @constCast(platform), self, self.inner, params, capture, progress);
     }
 
     pub fn glpLimits(self: *const LoadedModel) zml.glp.Limits {
@@ -616,7 +616,15 @@ pub const ShortConv = struct {
             });
             break :b conv_out_.slice(.seq, .{ .end = Bx.dim(.seq) });
         } else b: {
-            cache.state = cache.state.rollRight1d(.seq, -1).scatterSlices(.{ .layer = cache_index, .seq = tokens_position_offset.convert(.u32).clamp(.scalar(@as(u32, 0), .u32), .scalar(self.config.conv_L_cache - 1, .u32)) }, Bx, .{ .indices_are_sorted = true, .update_fn = zml.Tensor.ScatterOpts.override }).reuseBuffer(cache.state);
+            // Roll/shift only the row of the layer being updated. Rolling the
+            // whole cache here corrupts every layer's history: each layer runs
+            // this code in sequence, so a shared roll shifts row N once per
+            // preceding layer, and layer 1+ decode against the wrong conv
+            // window (observed as a 27% residual divergence at layer 1).
+            const seq_index = tokens_position_offset.convert(.u32).clamp(.scalar(@as(u32, 0), .u32), .scalar(self.config.conv_L_cache - 1, .u32));
+            const row = cache.state.slice(.layer, .dynSingle(cache_index));
+            const row_updated = row.rollRight1d(.seq, -1).scatterSlices(.{ .seq = seq_index }, Bx, .{ .indices_are_sorted = true, .update_fn = zml.Tensor.ScatterOpts.override });
+            cache.state = cache.state.scatterSlices(.{ .layer = cache_index }, row_updated, .{ .indices_are_sorted = true, .update_fn = zml.Tensor.ScatterOpts.override }).reuseBuffer(cache.state);
             const kernel = self.kernel.squeeze(.in).rename(.{ .out = .d, .kernel_size = .seq });
             const sh = kernel.shape().insert(.last, .{ .batch = tokens_position_offset.dim(.batch) });
             break :b cache.state.slice(.layer, .dynSingle(cache_index)).mul(kernel.broad(sh).transpose(.{ .batch, .seq, .d })).sum(.seq);

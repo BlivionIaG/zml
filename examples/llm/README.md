@@ -8,7 +8,6 @@ We support the following models, automatically detected from the `model_type` in
 - Qwen 3.5
 - LFM 2.5 (flat `lfm2` configs)
 - LFM 3 (flat `lfm3` configs and the text backbone of `lfm3_omni` checkpoints, e.g. LFM3-Omni-2B)
-- LFM 3 (text backbone, including the LFM3-Omni text path)
 
 ## Run
 

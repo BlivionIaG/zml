@@ -1,0 +1,6 @@
+__pycache__/
+captures/
+results/*.log
+vectors/*.log
+results/*.jsonl
+vectors/*.glp
